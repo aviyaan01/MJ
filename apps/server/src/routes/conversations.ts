@@ -258,6 +258,11 @@ async function streamAssistantTurn(params: {
   let accumulated = '';
   let currentModel = activeModel;
   const startedAt = Date.now();
+  const turnState = {
+    toolCallsCount: 0,
+    sawUntrustedContent: false,
+    maxToolCallsPerTurn: 5,
+  };
 
   const onToolCall =
     deps.toolRegistry && permissions.toolCalling
@@ -286,6 +291,7 @@ async function streamAssistantTurn(params: {
           {
             channel: 'chat',
             conversationId,
+            turnState,
             requestConfirmation: confirmationManager
               ? async (req) => {
                 const pending = confirmationManager.createWaitablePending({
@@ -522,6 +528,8 @@ async function streamAssistantTurn(params: {
       request.log.error(
         {
           reqId: request.id,
+          provider: activeProvider,
+          model: currentModel,
           code: appErr.code,
           category: appErr.category,
           statusCode: appErr.statusCode,
@@ -529,7 +537,7 @@ async function streamAssistantTurn(params: {
             ? { upstreamError: appErr.upstreamDiagnostic }
             : {}),
         },
-        'Grok chat request failed',
+        `AI chat request failed (provider=${activeProvider})`,
       );
 
       let savedPartial: MessageDTO | null = null;
@@ -579,6 +587,8 @@ export function registerConversationRoutes(
   app: FastifyInstance,
   deps: ConversationRouteDeps,
 ): void {
+  const activeStreamConversations = new Set<string>();
+
   app.get('/api/conversations', { preHandler: deps.requireSession }, async (request) => {
     const query = request.query as { q?: string };
     // Clamp search query length to prevent sending unbounded strings into the DB LIKE expression.
@@ -649,43 +659,57 @@ export function registerConversationRoutes(
         });
       }
 
-      const preflight = await prepareChatPreflight({
-        requestId: request.id,
-        deps,
-        modelOverride: body.model,
-        providerOverride: body.provider,
-      });
-
-      const shouldAutoTitle =
-        existing.conversation.title === 'New conversation' && existing.messages.length === 0;
-      const updatedTitle = shouldAutoTitle
-        ? buildConversationTitleFromPrompt(body.content)
-        : undefined;
-
-      if (updatedTitle) {
-        await deps.repo.touchConversation(id, { title: updatedTitle });
+      if (activeStreamConversations.has(id)) {
+        throw new AppError({
+          code: ErrorCodes.RATE_LIMITED,
+          category: 'validation',
+          statusCode: 409,
+          message: 'A response is already streaming for this conversation. Please wait for it to finish.',
+        });
       }
 
-      const userMessage = await deps.repo.addMessage({
-        conversationId: id,
-        role: 'user',
-        content: body.content,
-        status: 'completed',
-      });
+      activeStreamConversations.add(id);
+      try {
+        const preflight = await prepareChatPreflight({
+          requestId: request.id,
+          deps,
+          modelOverride: body.model,
+          providerOverride: body.provider,
+        });
 
-      await streamAssistantTurn({
-        request,
-        reply,
-        deps,
-        conversationId: id,
-        userMessageId: userMessage.id,
-        modelOverride: preflight.activeModel,
-        providerOverride: preflight.activeProvider,
-        freeOnly: preflight.freeOnly,
-        localOnly: preflight.localOnly,
-        streamOverride: body.stream,
-        updatedTitle,
-      });
+        const shouldAutoTitle =
+          existing.conversation.title === 'New conversation' && existing.messages.length === 0;
+        const updatedTitle = shouldAutoTitle
+          ? buildConversationTitleFromPrompt(body.content)
+          : undefined;
+
+        if (updatedTitle) {
+          await deps.repo.touchConversation(id, { title: updatedTitle });
+        }
+
+        const userMessage = await deps.repo.addMessage({
+          conversationId: id,
+          role: 'user',
+          content: body.content,
+          status: 'completed',
+        });
+
+        await streamAssistantTurn({
+          request,
+          reply,
+          deps,
+          conversationId: id,
+          userMessageId: userMessage.id,
+          modelOverride: preflight.activeModel,
+          providerOverride: preflight.activeProvider,
+          freeOnly: preflight.freeOnly,
+          localOnly: preflight.localOnly,
+          streamOverride: body.stream,
+          updatedTitle,
+        });
+      } finally {
+        activeStreamConversations.delete(id);
+      }
     },
   );
 

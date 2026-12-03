@@ -10,9 +10,15 @@ async function main() {
       '[MJ Server] AUTH_SECRET is unset or placeholder — generated a temporary per-process secret for local development.',
     );
   }
-  if (!config.apiKeyConfigured) {
+  const hasAnyProvider =
+    Boolean(config.aiProviders.gemini.apiKey) ||
+    Boolean(config.aiProviders.groq.apiKey) ||
+    config.aiProviders.ollama.enabled ||
+    (!config.freeOnlyMode && config.apiKeyConfigured);
+
+  if (!hasAnyProvider) {
     console.warn(
-      '[MJ Server] XAI_API_KEY is not configured (or is still a placeholder). Chat responses will return a structured INVALID_API_KEY notice until configured in .env.',
+      '[MJ Server] No AI provider is configured (GEMINI_API_KEY, GROQ_API_KEY, OLLAMA_ENABLED, or XAI_API_KEY). Chat responses will return a structured error until a provider is configured in .env.',
     );
   }
 
@@ -61,8 +67,18 @@ async function main() {
     );
   }
 
+  const activeProvider = config.aiProviders.defaultProvider;
+  const activeModel =
+    activeProvider === 'gemini' || activeProvider === 'auto'
+      ? config.aiProviders.gemini.model
+      : activeProvider === 'ollama'
+        ? config.aiProviders.ollama.model
+        : activeProvider === 'groq'
+          ? config.aiProviders.groq.model
+          : config.xaiTextModel;
+
   console.log(
-    `[MJ Server] MJ Assistant API listening at http://${config.host}:${config.port} (env=${config.appEnv}, model=${config.xaiTextModel}, db=${basename(dbHandle.filePath)})`,
+    `[MJ Server] MJ Assistant API listening at http://${config.host}:${config.port} (env=${config.appEnv}, provider=${activeProvider}, model=${activeModel}, db=${basename(dbHandle.filePath)})`,
   );
 }
 

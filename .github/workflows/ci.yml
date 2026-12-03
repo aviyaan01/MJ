@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  node:
+    name: Node Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  rust-windows:
+    name: Rust / Tauri Unit Tests & Clippy (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
+  docker:
+    name: Docker Image Builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Backend & Monolith Image (Dockerfile)
+        run: docker build -f Dockerfile -t mj-assistant-server:ci .
+      - name: Build Standalone Frontend Image (Dockerfile.frontend)
+        run: docker build -f Dockerfile.frontend --build-arg VITE_API_BASE_URL=https://api.example.com -t mj-assistant-web:ci .

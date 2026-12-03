@@ -251,7 +251,7 @@ describe('Split Production Deployment Readiness', () => {
     expect(locationBlock).toContain("script-src 'self'");
     expect(locationBlock).toContain("style-src 'self' 'unsafe-inline'");
     expect(locationBlock).toContain(
-      "connect-src 'self' https://api.yourdomain.com wss://generativelanguage.googleapis.com https://generativelanguage.googleapis.com",
+      "connect-src 'self' https://api.yourdomain.com wss://api.yourdomain.com wss://generativelanguage.googleapis.com https://generativelanguage.googleapis.com",
     );
     expect(locationBlock).toContain("media-src 'self' blob:");
     expect(locationBlock).toContain("object-src 'none'");
@@ -268,7 +268,7 @@ describe('Split Production Deployment Readiness', () => {
     expect(httpsNginx).not.toContain('$proxy_add_x_forwarded_for');
 
     const serverApp = readFileSync(resolve(rootDir, 'apps/server/src/app.ts'), 'utf8');
-    expect(serverApp).toContain("trustProxy: config.appEnv === 'production'");
+    expect(serverApp).toContain('config.trustProxy');
 
     // 3. Stage string in health route matches README title
     const readmeTitleLine = readFileSync(resolve(rootDir, 'README.md'), 'utf8').split(/\r?\n/)[0] ?? '';

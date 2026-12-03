@@ -34,11 +34,19 @@ export interface ToolConfirmationRequest {
   target: string;
 }
 
+export interface ToolTurnGuardState {
+  toolCallsCount: number;
+  sawUntrustedContent: boolean;
+  maxToolCallsPerTurn?: number;
+}
+
 export interface ToolExecutionContext {
   source: AuditSource;
   channel: 'chat' | 'voice';
   conversationId?: string;
   confirmed?: boolean;
+  serverFileToolsEnabled?: boolean;
+  turnState?: ToolTurnGuardState;
   getPermissions: () => Promise<PermissionsStateDTO>;
   recordAuditLog: (entry: ToolAuditInput) => Promise<AuditLogEntryDTO | void>;
   listAllowlist: (kind?: AllowlistKind) => Promise<AllowlistEntryDTO[]>;
@@ -74,6 +82,9 @@ export interface MjToolDefinition<
   jsonSchema: Record<string, unknown>;
   geminiParameters?: Record<string, unknown>;
   risk: ToolRiskLevel;
+  resolveRisk?: (args: z.infer<TSchema>) => ToolRiskLevel;
+  hasSideEffect?: boolean;
+  untrustedOutput?: boolean;
   requiredPermission: ControllablePermissionKey;
   requiredPermissions?: ControllablePermissionKey[];
   getTarget?: (args: z.infer<TSchema>) => string;

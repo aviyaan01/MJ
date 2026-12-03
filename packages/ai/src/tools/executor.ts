@@ -88,7 +88,30 @@ export async function executeToolCallSafely(
 
   const args = parsed.data;
   const target = tool.getTarget ? tool.getTarget(args) : tool.name;
-  const summary = tool.summarizeAction ? tool.summarizeAction(args) : `Execute tool ${tool.name}`;
+  let summary = tool.summarizeAction ? tool.summarizeAction(args) : `Execute tool ${tool.name}`;
+
+  if (ctx.turnState) {
+    const maxCalls = ctx.turnState.maxToolCallsPerTurn ?? 5;
+    if (ctx.turnState.toolCallsCount >= maxCalls) {
+      const detail = `Tool call limit per turn (${maxCalls}) exceeded; blocked "${tool.name}".`;
+      await ctx.recordAuditLog({
+        capability: tool.requiredPermission,
+        action: `Blocked AI tool "${tool.name}" (per-turn cap reached)`,
+        target,
+        outcome: 'denied',
+        source: ctx.source,
+        detail,
+      });
+      return {
+        ok: false,
+        toolName: tool.name,
+        status: 'denied',
+        errorCode: ErrorCodes.RATE_LIMITED,
+        error: detail,
+      };
+    }
+    ctx.turnState.toolCallsCount += 1;
+  }
 
   const permissions = await ctx.getPermissions();
   if (!permissions.toolCalling) {
@@ -155,7 +178,16 @@ export async function executeToolCallSafely(
     }
   }
 
-  if (tool.risk === 'confirm' && ctx.confirmed !== true) {
+  let effectiveRisk = tool.resolveRisk ? tool.resolveRisk(args) : tool.risk;
+  if (
+    ctx.turnState?.sawUntrustedContent &&
+    (effectiveRisk === 'confirm' || tool.hasSideEffect === true)
+  ) {
+    effectiveRisk = 'confirm';
+    summary = `${summary} (confirmation enforced after untrusted tool output)`;
+  }
+
+  if (effectiveRisk === 'confirm' && ctx.confirmed !== true) {
     if (!ctx.requestConfirmation) {
       const detail = `Explicit user confirmation is required before running "${tool.name}".`;
       await ctx.recordAuditLog({
@@ -221,6 +253,9 @@ export async function executeToolCallSafely(
 
   try {
     const result = await tool.execute(args, scopedCtx);
+    if (ctx.turnState && tool.untrustedOutput) {
+      ctx.turnState.sawUntrustedContent = true;
+    }
     const sources = Array.isArray(result.sources)
       ? (result.sources as ToolExecutionResult['sources'])
       : undefined;

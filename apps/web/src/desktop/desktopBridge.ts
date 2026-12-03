@@ -137,11 +137,9 @@ export async function tauriSearchApprovedFiles(
 
 export async function tauriOrganizeApprovedFolder(
   folderPath: string,
-  confirmed: boolean,
 ): Promise<{ movedCount: number; skippedCount: number; details: string[] }> {
   return invokeTauri('desktop_organize_files', {
     folderPath,
-    confirmed,
   });
 }
 
@@ -188,14 +186,26 @@ export async function tauriWindowAction(action: DesktopWindowActionKind): Promis
 
 export async function tauriCloseApprovedApp(
   executablePath: string,
-): Promise<{ target: string; closedCount: number }> {
-  return invokeTauri<{ target: string; closedCount: number }>('desktop_close_app', {
+  force?: boolean,
+): Promise<{
+  target: string;
+  closedCount: number;
+  gracefulClosedCount?: number;
+  forceKilledCount?: number;
+}> {
+  return invokeTauri<{
+    target: string;
+    closedCount: number;
+    gracefulClosedCount?: number;
+    forceKilledCount?: number;
+  }>('desktop_close_app', {
     executablePath,
+    ...(force !== undefined ? { force } : {}),
   });
 }
 
-export async function tauriTypeText(text: string, confirmed: boolean): Promise<number> {
-  return invokeTauri<number>('desktop_type_text', { text, confirmed });
+export async function tauriTypeText(text: string): Promise<number> {
+  return invokeTauri<number>('desktop_type_text', { text });
 }
 
 export async function tauriPressShortcut(
@@ -204,11 +214,8 @@ export async function tauriPressShortcut(
   return invokeTauri<string>('desktop_press_shortcut', { shortcut });
 }
 
-export async function tauriPowerAction(
-  action: DesktopPowerActionKind,
-  confirmed: boolean,
-): Promise<string> {
-  return invokeTauri<string>('desktop_power_action', { action, confirmed });
+export async function tauriPowerAction(action: DesktopPowerActionKind): Promise<string> {
+  return invokeTauri<string>('desktop_power_action', { action });
 }
 
 export interface BrowserTelemetrySnapshot {

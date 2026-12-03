@@ -1,8 +1,8 @@
-# MJ Assistant — API Integration Reference (xAI & Backend REST/SSE)
+# MJ Assistant — API Integration Reference (Gemini Primary, Failover & Backend REST/SSE)
 
-This document details all external xAI API integrations and internal backend routes implemented across Stages 1, 2, 4, and 5.
+This document details all external AI provider integrations (**Google Gemini primary** with zero-cost Ollama/Groq failover and optional paid xAI Grok fallback when `FREE_ONLY_MODE=false`) and internal backend routes implemented in MJ Assistant.
 
-> **Pre-deployment reminder (Section 03 & Appendix A):** Re-verify current supported text/voice model identifiers and per-unit pricing at [docs.x.ai](https://docs.x.ai) and [console.x.ai](https://console.x.ai) before each deployment. `grok-voice-latest` is a moving alias.
+> **Pre-deployment reminder:** Re-verify current supported Gemini / failover model identifiers before each deployment. All API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENWEATHER_API_KEY`, `WEB_SEARCH_API_KEY`, optional `XAI_API_KEY`) stay strictly on the Fastify server.
 
 ---
 
@@ -10,9 +10,12 @@ This document details all external xAI API integrations and internal backend rou
 
 | Variable | Required | Where Stored | Purpose |
 |---|---|---|---|
-| `XAI_API_KEY` | Yes (AI features) | Server `.env` only (never bundled/sent to browser) | Authorizes requests to `api.x.ai/v1` |
+| `GEMINI_API_KEY` | Primary AI & Voice | Server `.env` only (never bundled/sent to browser) | Authorizes Google Gemini chat, grounding search, STT, and Gemini Live voice |
+| `GROQ_API_KEY` / `OLLAMA_BASE_URL` | Optional zero-cost failover | Server `.env` only | Zero-cost chat and Whisper STT fallback |
+| `OPENWEATHER_API_KEY` / `WEB_SEARCH_API_KEY` | Optional tools | Server `.env` only | Live weather lookup & optional external search override |
+| `XAI_API_KEY` | Optional (`FREE_ONLY_MODE=false`) | Server `.env` only | Optional paid Grok fallback |
 | `AUTH_SECRET` | Yes in production | Server `.env` only | Signs `HttpOnly` `mj_session` cookies (HMAC-SHA256, >= 32 chars) |
-| `APP_ACCESS_PASSCODE` | Yes in production | Server `.env` only | Gates Unlock screen when set (>= 8 chars in production) |
+| `APP_ACCESS_PASSCODE` | Yes in production | Server `.env` only | Gates Unlock screen when set (>= 12 chars in production) |
 
 ---
 

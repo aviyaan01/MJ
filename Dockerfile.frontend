@@ -36,7 +36,8 @@ FROM nginx:1.27-alpine
 ARG VITE_API_BASE_URL=""
 COPY deploy/nginx.frontend.conf /etc/nginx/conf.d/default.conf
 RUN API_ORIGIN=$(printf '%s' "$VITE_API_BASE_URL" | sed -nE 's#^(https?://[^/]+).*#\1#p') \
- && if [ -n "$API_ORIGIN" ]; then sed -i "s#https://api.yourdomain.com#${API_ORIGIN}#g" /etc/nginx/conf.d/default.conf; fi
+ && WS_ORIGIN=$(printf '%s' "$API_ORIGIN" | sed -E 's#^https://#wss://#; s#^http://#ws://#') \
+ && if [ -n "$API_ORIGIN" ]; then sed -i "s#https://api.yourdomain.com#${API_ORIGIN}#g; s#wss://api.yourdomain.com#${WS_ORIGIN}#g" /etc/nginx/conf.d/default.conf; fi
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
 
 EXPOSE 80

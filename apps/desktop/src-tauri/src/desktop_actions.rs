@@ -10,7 +10,7 @@ use url::{Host, Url};
 
 use crate::audit::{append_audit_entry, read_recent_audit_entries, DesktopAuditEntry};
 use crate::permissions::{
-    has_shell_metachars, is_exe_in_allowlist, is_forbidden_shell_target,
+    canonicalize_clean, has_shell_metachars, is_exe_in_allowlist, is_forbidden_shell_target,
     is_path_within_allowlist, is_protected_system_path, load_permissions,
     normalize_approved_domain, normalize_exe_key, revoke_all_permissions, save_allowlist,
     set_single_permission, validate_approved_exe_path, DesktopAllowlist, DesktopAllowlistState,
@@ -87,12 +87,72 @@ pub fn desktop_get_permissions(app: AppHandle) -> DesktopPermissions {
     load_permissions(&app)
 }
 
+pub fn requires_native_permission_confirmation(enabled: bool) -> bool {
+    enabled
+}
+
+pub fn format_permission_confirmation_message(key: &str) -> String {
+    format!(
+        "Enable desktop capability \"{key}\" in MJ Assistant?\n\nOnly enable capabilities you actively want MJ Assistant to use."
+    )
+}
+
+pub fn format_organize_confirmation_message(folder: &Path) -> String {
+    format!(
+        "Allow MJ Assistant to organize and move files inside:\n\n{}\n\nFiles will be moved into Documents, Images, Data, and Other subfolders.",
+        folder.to_string_lossy()
+    )
+}
+
+/// Shows a native OS Yes/No warning confirmation dialog on a blocking thread.
+/// Webview JavaScript cannot bypass or forge the result of this dialog.
+pub async fn prompt_native_confirmation(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+) -> Result<bool, String> {
+    let prompt_app = app.clone();
+    let title_owned = title.to_string();
+    let message_owned = message.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        prompt_app
+            .dialog()
+            .message(message_owned)
+            .title(title_owned)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| format!("Native confirmation dialog task failed: {e}"))
+}
+
 #[tauri::command]
-pub fn desktop_set_permission(
+pub async fn desktop_set_permission(
     app: AppHandle,
     key: String,
     enabled: bool,
 ) -> Result<DesktopPermissions, String> {
+    if requires_native_permission_confirmation(enabled) {
+        let confirmed = prompt_native_confirmation(
+            &app,
+            "MJ Assistant — Confirm Capability Enable",
+            &format_permission_confirmation_message(&key),
+        )
+        .await?;
+        if !confirmed {
+            let _ = append_audit_entry(
+                &app,
+                &key,
+                "Cancelled enabling desktop capability in native dialog",
+                &key,
+                "cancelled",
+                None,
+            );
+            return Err(format!("Enabling capability \"{key}\" was cancelled by user."));
+        }
+    }
+
     let perms = set_single_permission(&app, &key, enabled)?;
     let _ = append_audit_entry(
         &app,
@@ -237,7 +297,7 @@ pub async fn desktop_pick_and_approve_folder(
     let Some(raw_path) = folder_path.as_path() else {
         return Err("Selected item is not a local filesystem folder.".to_string());
     };
-    let canonical = fs::canonicalize(raw_path)
+    let canonical = canonicalize_clean(raw_path)
         .map_err(|e| format!("Could not resolve selected folder: {e}"))?;
     if is_protected_system_path(&canonical) {
         let target_str = canonical.to_string_lossy().to_string();
@@ -282,6 +342,39 @@ pub async fn desktop_pick_and_approve_folder(
     Ok(Some(canonical_str))
 }
 
+const SHARED_PUBLIC_SUFFIX_HOSTS: &[&str] = &[
+    "github.io",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "onrender.com",
+    "herokuapp.com",
+    "appspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "fly.dev",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "s3.amazonaws.com",
+];
+
+pub fn is_shared_public_suffix_host(domain: &str) -> bool {
+    let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    SHARED_PUBLIC_SUFFIX_HOSTS.iter().any(|suffix| clean == *suffix)
+}
+
+pub fn format_domain_approval_message(clean_domain: &str) -> String {
+    if is_shared_public_suffix_host(clean_domain) {
+        format!(
+            "WARNING: \"{clean_domain}\" is a shared hosting public suffix.\n\nApproving \"{clean_domain}\" will allow ALL third-party subdomains (*.{clean_domain}), not just a single site. Consider approving a specific subdomain instead.\n\nAllow MJ Assistant Desktop Companion to open HTTPS links on {clean_domain}?"
+        )
+    } else {
+        format!(
+            "Allow MJ Assistant Desktop Companion to open HTTPS links on:\n\n{clean_domain}\n\nApprove only domains you trust."
+        )
+    }
+}
+
 /// Native Rust-controlled domain approval gated by a native OS Yes/No confirmation prompt
 /// so webview scripts cannot silently add domains to Rust's allowlist without explicit user approval.
 #[tauri::command]
@@ -294,13 +387,11 @@ pub async fn desktop_approve_domain_native(
         .ok_or_else(|| "Invalid HTTPS domain name.".to_string())?;
 
     let prompt_app = app.clone();
-    let domain_display = clean_domain.clone();
+    let prompt_message = format_domain_approval_message(&clean_domain);
     let confirmed = tauri::async_runtime::spawn_blocking(move || {
         prompt_app
             .dialog()
-            .message(format!(
-                "Allow MJ Assistant Desktop Companion to open HTTPS links on:\n\n{domain_display}\n\nApprove only domains you trust."
-            ))
+            .message(prompt_message)
             .title("MJ Assistant — Native Domain Approval")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::YesNo)
@@ -583,7 +674,7 @@ pub fn desktop_search_files(
     let canonical_root = is_path_within_allowlist(Path::new(&folder_path), &approved_folders)?;
     let needle = query.trim().to_lowercase();
     let mut results = Vec::new();
-    collect_files_bounded(&canonical_root, &needle, 0, &mut results);
+    collect_files_bounded(&canonical_root, &canonical_root, &needle, 0, &mut results);
 
     let _ = append_audit_entry(
         &app,
@@ -644,7 +735,33 @@ pub fn desktop_open_folder(
     Ok(canonical_str)
 }
 
-fn collect_files_bounded(dir: &Path, needle: &str, depth: usize, out: &mut Vec<FileSearchMatch>) {
+fn is_reparse_or_symlink(entry: &fs::DirEntry) -> bool {
+    let Ok(ft) = entry.file_type() else {
+        return true;
+    };
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_files_bounded(
+    canonical_root: &Path,
+    dir: &Path,
+    needle: &str,
+    depth: usize,
+    out: &mut Vec<FileSearchMatch>,
+) {
     if depth > 4 || out.len() >= 100 {
         return;
     }
@@ -655,28 +772,42 @@ fn collect_files_bounded(dir: &Path, needle: &str, depth: usize, out: &mut Vec<F
         if out.len() >= 100 {
             break;
         }
+        // Never follow symlinks or Windows NTFS junctions/reparse points.
+        if is_reparse_or_symlink(&entry) {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_files_bounded(&path, needle, depth + 1, out);
-        } else if let Ok(meta) = entry.metadata() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if needle.is_empty() || name.to_lowercase().contains(needle) {
-                out.push(FileSearchMatch {
-                    name,
-                    path: path.to_string_lossy().to_string(),
-                    size_bytes: meta.len(),
-                });
+        let Ok(canonical_child) = canonicalize_clean(&path) else {
+            continue;
+        };
+        if !canonical_child.starts_with(canonical_root) || is_protected_system_path(&canonical_child) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_files_bounded(canonical_root, &canonical_child, needle, depth + 1, out);
+        } else if ft.is_file() {
+            if let Ok(meta) = fs::symlink_metadata(&canonical_child) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if needle.is_empty() || name.to_lowercase().contains(needle) {
+                    out.push(FileSearchMatch {
+                        name,
+                        path: canonical_child.to_string_lossy().to_string(),
+                        size_bytes: meta.len(),
+                    });
+                }
             }
         }
     }
 }
 
 #[tauri::command]
-pub fn desktop_organize_files(
+pub async fn desktop_organize_files(
     app: AppHandle,
     state: State<'_, DesktopAllowlistState>,
     folder_path: String,
-    confirmed: bool,
 ) -> Result<OrganizePlanSummary, String> {
     let perms = load_permissions(&app);
     if !perms.file_write {
@@ -700,16 +831,23 @@ pub fn desktop_organize_files(
     };
 
     let canonical_root = is_path_within_allowlist(Path::new(&folder_path), &approved_folders)?;
-    if !confirmed {
+    let native_confirmed = prompt_native_confirmation(
+        &app,
+        "MJ Assistant — Confirm File Organization",
+        &format_organize_confirmation_message(&canonical_root),
+    )
+    .await?;
+
+    if !native_confirmed {
         let _ = append_audit_entry(
             &app,
             "fileWrite",
-            "Cancelled unconfirmed file organization",
+            "Cancelled file organization in native confirmation dialog",
             &canonical_root.to_string_lossy(),
             "cancelled",
-            Some("Explicit confirmation is required before moving files"),
+            Some("User declined native OS confirmation before moving files"),
         );
-        return Err("Explicit confirmation is required before modifying local files.".to_string());
+        return Err("Explicit native confirmation is required before modifying local files.".to_string());
     }
 
     let mut moved_count = 0usize;
@@ -720,8 +858,16 @@ pub fn desktop_organize_files(
         .map_err(|e| format!("Could not read target directory: {e}"))?;
 
     for entry in entries.flatten() {
+        if is_reparse_or_symlink(&entry) {
+            skipped_count += 1;
+            continue;
+        }
         let src = entry.path();
-        if !src.is_file() {
+        let Ok(canonical_src) = canonicalize_clean(&src) else {
+            skipped_count += 1;
+            continue;
+        };
+        if !canonical_src.starts_with(&canonical_root) || !canonical_src.is_file() {
             continue;
         }
         let ext = src
@@ -862,7 +1008,30 @@ pub fn desktop_validate_shortcut_trigger(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_approved_https_url;
+    use super::{
+        format_domain_approval_message, format_organize_confirmation_message,
+        format_permission_confirmation_message, is_shared_public_suffix_host,
+        requires_native_permission_confirmation, validate_approved_https_url,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn warns_when_approving_shared_public_suffix_hosts() {
+        assert!(is_shared_public_suffix_host("github.io"));
+        assert!(is_shared_public_suffix_host("vercel.app"));
+        assert!(!is_shared_public_suffix_host("my-app.vercel.app"));
+        assert!(format_domain_approval_message("github.io").contains("shared hosting public suffix"));
+        assert!(!format_domain_approval_message("my-app.vercel.app").contains("shared hosting public suffix"));
+    }
+
+    #[test]
+    fn permission_enable_requires_native_confirmation_but_disable_is_free() {
+        assert!(requires_native_permission_confirmation(true));
+        assert!(!requires_native_permission_confirmation(false));
+        assert!(format_permission_confirmation_message("fileWrite").contains("fileWrite"));
+        assert!(format_organize_confirmation_message(Path::new("C:\\Users\\x\\Docs"))
+            .contains("C:\\Users\\x\\Docs"));
+    }
 
     #[test]
     fn rejects_url_bypasses_and_allows_exact_and_subdomains() {

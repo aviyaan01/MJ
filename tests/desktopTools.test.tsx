@@ -221,7 +221,7 @@ describe('Desktop Tools, Granular Permissions & Tauri Rust Hardening', () => {
     expect(brightOk.ok).toBe(true);
     expect(brightOk.clientAction).toEqual({ kind: 'brightness_set', level: 80 });
 
-    const winOk = (
+    const winPending = (
       await ctx.app.inject({
         method: 'POST',
         url: '/api/voice/tools/execute',
@@ -229,10 +229,19 @@ describe('Desktop Tools, Granular Permissions & Tauri Rust Hardening', () => {
         payload: { name: 'window_action', args: { action: 'close_tab' } },
       })
     ).json();
+    expect(winPending.status).toBe('confirmation_required');
+    const winOk = (
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/tools/confirm',
+        headers: { cookie },
+        payload: { confirmationId: winPending.pendingConfirmation.confirmationId, decision: 'approve' },
+      })
+    ).json();
     expect(winOk.ok).toBe(true);
     expect(winOk.clientAction).toEqual({ kind: 'window_action', action: 'close_tab' });
 
-    const shortcutOk = (
+    const shortcutPending = (
       await ctx.app.inject({
         method: 'POST',
         url: '/api/voice/tools/execute',
@@ -240,15 +249,33 @@ describe('Desktop Tools, Granular Permissions & Tauri Rust Hardening', () => {
         payload: { name: 'press_shortcut', args: { shortcut: 'Ctrl+W' } },
       })
     ).json();
+    expect(shortcutPending.status).toBe('confirmation_required');
+    const shortcutOk = (
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/tools/confirm',
+        headers: { cookie },
+        payload: { confirmationId: shortcutPending.pendingConfirmation.confirmationId, decision: 'approve' },
+      })
+    ).json();
     expect(shortcutOk.ok).toBe(true);
     expect(shortcutOk.clientAction).toEqual({ kind: 'press_shortcut', shortcut: 'Ctrl+W' });
 
-    const closeOk = (
+    const closePending = (
       await ctx.app.inject({
         method: 'POST',
         url: '/api/voice/tools/execute',
         headers: { cookie },
         payload: { name: 'close_approved_app', args: { target: 'VS Code' } },
+      })
+    ).json();
+    expect(closePending.status).toBe('confirmation_required');
+    const closeOk = (
+      await ctx.app.inject({
+        method: 'POST',
+        url: '/api/tools/confirm',
+        headers: { cookie },
+        payload: { confirmationId: closePending.pendingConfirmation.confirmationId, decision: 'approve' },
       })
     ).json();
     expect(closeOk.ok).toBe(true);

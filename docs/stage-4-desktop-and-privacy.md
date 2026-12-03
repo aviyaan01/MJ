@@ -1,6 +1,8 @@
 # Stage 4 — Windows Desktop Companion & Privacy Hardening
 
-Implements **Sections 14 and 15** (including their hardened defaults) from the MJ Assistant specification while leaving Stage 3 capabilities (long-term memory, arbitrary tool calling, web search, cloud file analysis, and scheduled automation) deferred and non-activatable.
+Implements **Sections 14 and 15** (hardened OFF-by-default permissions, allowlists, native OS confirmation dialogs, and audit logs) plus permission-gated AI function calling (`toolCalling`, default `false`). Cross-session long-term memory (`memoryAccess`), cloud document processing (`cloudFileProcessing`), and scheduled automation (`optionalAutomation`) remain OFF.
+
+> **Docker / Remote Server Deployment Note:** Server-side file tools (`read_approved_folder`, `read_approved_file`, `write_approved_note`, `file_search`, `organize_files`) operate on the filesystem where the **Fastify server** runs, NOT the user's local PC when deployed remotely in Docker. In production non-local deployments, server-side file tools are disabled by default (`ENABLE_SERVER_FILE_TOOLS=false`); use the local Tauri Desktop Companion for local PC files.
 
 ---
 

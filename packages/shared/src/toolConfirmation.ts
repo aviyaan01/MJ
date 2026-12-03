@@ -116,10 +116,36 @@ function containsNormalizedPhrase(normalizedText: string, phrase: string): boole
   return normalizedText.includes(` ${phrase} `);
 }
 
+const NEGATION_OF_PROBLEM_PHRASES = [
+  'no problem',
+  'no worries',
+  'no issue',
+  'no issues',
+  'no prob',
+  'koi baat nahi',
+  'koi bat nahi',
+  'koi dikkat nahi',
+  'कोई बात नहीं',
+  'कोई दिक्कत नहीं',
+  'kono somossa nei',
+  'kono shomoshsha nei',
+  'কোনো সমস্যা নেই',
+  'কোন সমস্যা নেই',
+];
+
+function stripNegationOfProblemPhrases(normalizedText: string): string {
+  let result = ` ${normalizedText} `;
+  for (const phrase of NEGATION_OF_PROBLEM_PHRASES) {
+    result = result.replaceAll(` ${phrase} `, ' ');
+  }
+  return result.replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Parses spoken confirmation responses across English, Bangla, Banglish, Hindi, and Hinglish.
  * Cancel phrases take precedence over approve phrases so negated forms (e.g. "করো না", "mat karo")
- * never trigger approval.
+ * never trigger approval. Harmless negation-of-problem idioms (e.g. "no problem, go ahead")
+ * are stripped before cancel checks, and ambiguous input always returns `null`.
  */
 export function parseVoiceConfirmationDecision(transcript: string): VoiceConfirmationDecision {
   const normalized = transcript
@@ -131,19 +157,22 @@ export function parseVoiceConfirmationDecision(transcript: string): VoiceConfirm
 
   if (!normalized) return null;
 
+  const cleaned = stripNegationOfProblemPhrases(normalized);
+  if (!cleaned) return null;
+
   for (const phrase of CANCEL_PHRASES) {
-    if (containsNormalizedPhrase(normalized, phrase)) {
+    if (containsNormalizedPhrase(cleaned, phrase)) {
       return 'cancel';
     }
   }
 
-  const tokens = normalized.split(' ').filter(Boolean);
+  const tokens = cleaned.split(' ').filter(Boolean);
   if (tokens.some((token) => CANCEL_TOKENS.has(token))) {
     return 'cancel';
   }
 
   for (const phrase of APPROVE_PHRASES) {
-    if (containsNormalizedPhrase(normalized, phrase)) {
+    if (containsNormalizedPhrase(cleaned, phrase)) {
       return 'approve';
     }
   }
@@ -160,11 +189,12 @@ export const ExecuteVoiceToolSchema = z.object({
   name: z.string().min(1).max(128),
   args: z.record(z.string(), z.unknown()).optional().default({}),
   conversationId: z.string().uuid().optional(),
-  confirmed: z.boolean().optional(),
 });
 
 export const ConfirmToolActionSchema = z.object({
   confirmationId: z.string().min(1).max(128),
   decision: z.enum(['approve', 'cancel']).optional(),
   spokenText: z.string().max(400).optional(),
+  conversationId: z.string().uuid().optional(),
+  toolName: z.string().min(1).max(128).optional(),
 });

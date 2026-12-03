@@ -2,7 +2,12 @@
 
 MJ Assistant is a JARVIS-inspired personal AI assistant built in the obsidian-dark **MJ/AURA** visual identity (`#07080B` / `#0D1017` / `#121722` with cool ice-blue accents). It routes chat and voice with **Google Gemini** (`gemini-2.5-flash` & **Gemini Live**) as the primary provider, seamless **zero-cost failover** to **Ollama (Local)** and **Groq Free Tier** (plus OpenRouter `:free`, Cerebras, Mistral, GitHub Models, and browser Web Speech API fallback), and optional paid fallback to **xAI Grok**.
 
-This repository implements **Stages 1, 2, 4, and 5** (Sections **00, 01, 02, 03, 04, 05, 07, 08, 14, 15, 16, 17**, and **Final Development Instructions**). Stage 3 features (`memoryAccess`, long-term memory, arbitrary tool calling, web search, cloud file analysis, and scheduled automation) remain **strictly OFF and deferred**.
+This repository implements **Stages 1, 2, 4, and 5** plus **permission-gated AI function calling** (all tools ship OFF by default under `toolCalling` in Privacy & Permissions). Cross-session long-term memory (`memoryAccess`) and scheduled automation remain OFF.
+
+### Active Permission-Gated Tools (`toolCalling` OFF by default)
+- **Safe (permission + allowlist gated)**: `get_current_time`, `get_usage_summary`, `search_conversations`, `get_system_status`, `get_battery_cpu_ram_status`, `list_allowlist_entries`, `read_approved_folder`, `read_approved_file`, `file_search`, `open_folder`, `web_search` (grounded with sources, requires `externalWebServices`), `weather_report` (server-only OpenWeather key, requires `externalWebServices`), `youtube_search` / `youtube_play` (allowlisted domain + 5/min per-conversation rate limit), `clipboard_copy`, `clipboard_paste_summary`, `volume_set`, `volume_mute`, `brightness_set`, `lock_screen`, `sleep_display`, `window_action` (`minimize_all`, `maximize`, `switch`), and media shortcuts (`MediaPlayPause`, `MediaNextTrack`, `MediaPreviousTrack`).
+- **Confirmation-required (`risk: 'confirm'`, 20s server-issued confirmation + native Tauri OS dialog for destructive desktop actions)**: `open_approved_url`, `open_url`, `open_approved_app`, `close_approved_app` (graceful `WM_CLOSE` first, second native confirmation before force-kill), `write_approved_note`, `organize_files`, `type_text`, `window_action` (`close_tab`), editing/window `press_shortcut` (`Ctrl+X`, `Ctrl+V`, `Ctrl+A`, `Ctrl+S`, `Ctrl+W`, `Ctrl+Z`, `Ctrl+Y`, `Alt+Left`, `Alt+Right`, `Win+M`, `Win+D`), `pc_shutdown`, `pc_restart`, `pc_sleep`, and `pc_logoff`.
+- **Permanently blocked**: `run_shell_command` and all arbitrary shell/interpreter/LOLBin targets.
 
 ---
 
@@ -25,6 +30,8 @@ mj-assistant/
 ├── RESTORE.md      # Encrypted SQLite daily backup (.mjbak AES-256-GCM) & step-by-step restore instructions
 └── .env.example    # Environment placeholders only (no real secrets)
 ```
+
+> **Note on Agent Tooling:** `.agents/skills/**` and `skills-lock.json` in this repository are developer/coding-agent workflow tooling, not application runtime code. They are excluded from production Docker images via `.dockerignore`.
 
 ---
 

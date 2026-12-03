@@ -545,7 +545,7 @@ describe('Stage 4 Hardened Defaults, Desktop Companion Guardrails & Privacy Cent
       resolve(root, 'apps/desktop/src-tauri/src/permissions.rs'),
       'utf8',
     );
-    expect(permissionsRs).toContain('FORBIDDEN_EXECUTABLE_STEMS');
+    expect(permissionsRs).toContain('blocked-executables.json');
     expect(permissionsRs).toContain('certutil');
     expect(permissionsRs).toContain('pythonw');
     expect(permissionsRs).toContain('allowlist.json');

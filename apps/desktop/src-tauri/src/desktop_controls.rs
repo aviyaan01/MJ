@@ -4,6 +4,7 @@ use sysinfo::System;
 use tauri::{AppHandle, State};
 
 use crate::audit::append_audit_entry;
+use crate::desktop_actions::prompt_native_confirmation;
 use crate::permissions::{
     has_shell_metachars, is_exe_in_allowlist, load_permissions, normalize_exe_key,
     validate_approved_exe_path, DesktopAllowlistState, DesktopPermissions,
@@ -41,6 +42,29 @@ pub enum ConfirmActionGateError {
 pub struct CloseAppSummary {
     pub target: String,
     pub closed_count: usize,
+    pub graceful_closed_count: usize,
+    pub force_killed_count: usize,
+}
+
+pub fn format_type_text_confirmation_message(text: &str) -> String {
+    let char_count = text.chars().count();
+    let preview: String = text.chars().take(80).collect();
+    let ellipsis = if char_count > 80 { "…" } else { "" };
+    format!(
+        "Allow MJ Assistant to type {char_count} characters into the active window?\n\nPreview: \"{preview}{ellipsis}\""
+    )
+}
+
+pub fn format_power_confirmation_message(action: &str) -> String {
+    format!(
+        "Allow MJ Assistant to execute Windows power action: {action}?\n\nMake sure your work is saved before confirming."
+    )
+}
+
+pub fn format_force_kill_confirmation_message(target: &str, remaining_count: usize) -> String {
+    format!(
+        "{remaining_count} process(es) for:\n\n{target}\n\ndid not close after a graceful close request. Force-kill now? Unsaved work may be lost."
+    )
 }
 
 /// Validates percentage inputs (volume 0..=100, brightness 0..=100).
@@ -157,7 +181,7 @@ mod win32_impl {
         DestroyPhysicalMonitors, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, LUID};
     use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -176,8 +200,9 @@ mod win32_impl {
         VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, VK_W, VK_X, VK_Y, VK_Z,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetDesktopWindow, GetForegroundWindow, PostMessageW, ShowWindow, HWND_BROADCAST,
-        SC_MONITORPOWER, SW_MAXIMIZE, WM_SYSCOMMAND,
+        EnumWindows, GetDesktopWindow, GetForegroundWindow, GetWindowThreadProcessId,
+        PostMessageW, ShowWindow, HWND_BROADCAST, SC_MONITORPOWER, SW_MAXIMIZE, WM_CLOSE,
+        WM_SYSCOMMAND,
     };
 
     fn make_vk_input(vk: u16, flags: u32) -> INPUT {
@@ -280,7 +305,7 @@ mod win32_impl {
 
         if !any_succeeded {
             return Err(
-                "Display hardware did not accept DDC/CI SetMonitorBrightness (e.g. built-in panel without DDC/CI)."
+                "Built-in display not supported by DDC/CI brightness control (external DDC/CI monitor required)."
                     .to_string(),
             );
         }
@@ -466,6 +491,37 @@ mod win32_impl {
             other => Err(format!("Unsupported power action: {other}")),
         }
     }
+
+    struct EnumCloseContext {
+        target_pids: Vec<u32>,
+        posted_count: usize,
+    }
+
+    unsafe extern "system" fn enum_close_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumCloseContext);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 && ctx.target_pids.contains(&pid) {
+            if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                ctx.posted_count += 1;
+            }
+        }
+        1
+    }
+
+    pub fn request_graceful_close_pids(target_pids: &[u32]) -> usize {
+        if target_pids.is_empty() {
+            return 0;
+        }
+        let mut ctx = EnumCloseContext {
+            target_pids: target_pids.to_vec(),
+            posted_count: 0,
+        };
+        unsafe {
+            EnumWindows(Some(enum_close_callback), &mut ctx as *mut EnumCloseContext as LPARAM);
+        }
+        ctx.posted_count
+    }
 }
 
 #[cfg(not(windows))]
@@ -496,6 +552,9 @@ mod win32_impl {
     }
     pub fn perform_power_action(_action: &str) -> Result<(), String> {
         Err("Power actions are only supported on Windows desktop.".to_string())
+    }
+    pub fn request_graceful_close_pids(_target_pids: &[u32]) -> usize {
+        0
     }
 }
 
@@ -703,10 +762,11 @@ pub fn desktop_window_action(app: AppHandle, action: String) -> Result<String, S
 }
 
 #[tauri::command]
-pub fn desktop_close_app(
+pub async fn desktop_close_app(
     app: AppHandle,
     state: State<'_, DesktopAllowlistState>,
     executable_path: String,
+    force: Option<bool>,
 ) -> Result<CloseAppSummary, String> {
     let perms = load_permissions(&app);
     if !perms.app_closing {
@@ -756,32 +816,112 @@ pub fn desktop_close_app(
         return Err("Application is not in the native desktop allowlist.".to_string());
     }
 
+    let target_str = canonical_exe.to_string_lossy().to_string();
+    let initial_confirmed = prompt_native_confirmation(
+        &app,
+        "MJ Assistant — Confirm Close Application",
+        &format!("Allow MJ Assistant to close running windows for:\n\n{target_str}?"),
+    )
+    .await?;
+    if !initial_confirmed {
+        let _ = append_audit_entry(
+            &app,
+            "appClosing",
+            "Cancelled closing application in native dialog",
+            &target_str,
+            "cancelled",
+            None,
+        );
+        return Err("Closing application was cancelled by user.".to_string());
+    }
+
     let mut sys = System::new_all();
     sys.refresh_all();
-    let mut closed_count = 0usize;
-    for process in sys.processes().values() {
-        if exe_matches_allowlisted_target(process.exe(), &canonical_exe) && process.kill() {
-            closed_count += 1;
+    let initial_pids: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| exe_matches_allowlisted_target(p.exe(), &canonical_exe))
+        .map(|(pid, _)| pid.as_u32())
+        .collect();
+
+    if initial_pids.is_empty() {
+        return Ok(CloseAppSummary {
+            target: target_str,
+            closed_count: 0,
+            graceful_closed_count: 0,
+            force_killed_count: 0,
+        });
+    }
+
+    // Step 1: Request a graceful close via WM_CLOSE to matching top-level windows first.
+    let _ = win32_impl::request_graceful_close_pids(&initial_pids);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    sys.refresh_all();
+    let remaining_pids: Vec<u32> = initial_pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            sys.processes().iter().any(|(p, proc_info)| {
+                p.as_u32() == *pid && exe_matches_allowlisted_target(proc_info.exe(), &canonical_exe)
+            })
+        })
+        .collect();
+
+    let graceful_closed_count = initial_pids.len().saturating_sub(remaining_pids.len());
+    let mut force_killed_count = 0usize;
+
+    // Step 2: Only force-kill stubborn processes if `force == true` or user approves a second native dialog.
+    if !remaining_pids.is_empty() {
+        let allow_force_kill = if force.unwrap_or(false) {
+            true
+        } else {
+            prompt_native_confirmation(
+                &app,
+                "MJ Assistant — Confirm Force-Kill",
+                &format_force_kill_confirmation_message(&target_str, remaining_pids.len()),
+            )
+            .await?
+        };
+
+        if allow_force_kill {
+            for (pid, process) in sys.processes() {
+                if remaining_pids.contains(&pid.as_u32())
+                    && exe_matches_allowlisted_target(process.exe(), &canonical_exe)
+                    && process.kill()
+                {
+                    force_killed_count += 1;
+                }
+            }
         }
     }
 
-    let target_str = canonical_exe.to_string_lossy().to_string();
+    let closed_count = graceful_closed_count + force_killed_count;
+    let action_label = if force_killed_count > 0 {
+        "Force-killed allowlisted application processes"
+    } else {
+        "Gracefully closed allowlisted application processes"
+    };
     let _ = append_audit_entry(
         &app,
         "appClosing",
-        "Closed allowlisted desktop application processes",
+        action_label,
         &target_str,
         "allowed",
-        Some(&format!("Terminated {closed_count} matching process(es)")),
+        Some(&format!(
+            "Gracefully closed {graceful_closed_count}, force-killed {force_killed_count}"
+        )),
     );
     Ok(CloseAppSummary {
         target: target_str,
         closed_count,
+        graceful_closed_count,
+        force_killed_count,
     })
 }
 
 #[tauri::command]
-pub fn desktop_type_text(app: AppHandle, text: String, confirmed: bool) -> Result<usize, String> {
+pub async fn desktop_type_text(app: AppHandle, text: String) -> Result<usize, String> {
     let perms = load_permissions(&app);
     if !perms.text_typing {
         let _ = append_audit_entry(
@@ -810,16 +950,23 @@ pub fn desktop_type_text(app: AppHandle, text: String, confirmed: bool) -> Resul
         }
     };
 
-    if !confirmed {
+    let native_confirmed = prompt_native_confirmation(
+        &app,
+        "MJ Assistant — Confirm Text Typing",
+        &format_type_text_confirmation_message(&valid_text),
+    )
+    .await?;
+
+    if !native_confirmed {
         let _ = append_audit_entry(
             &app,
             "textTyping",
-            "Cancelled unconfirmed desktop text typing",
+            "Cancelled desktop text typing in native confirmation dialog",
             &format!("{} chars", valid_text.chars().count()),
             "cancelled",
-            Some("Explicit user confirmation is required before typing text"),
+            Some("User declined native OS confirmation before typing text"),
         );
-        return Err("Explicit confirmation is required before typing text.".to_string());
+        return Err("Explicit native confirmation is required before typing text.".to_string());
     }
 
     win32_impl::type_unicode_text(&valid_text)?;
@@ -878,37 +1025,47 @@ pub fn desktop_press_shortcut(app: AppHandle, shortcut: String) -> Result<String
 }
 
 #[tauri::command]
-pub fn desktop_power_action(
+pub async fn desktop_power_action(
     app: AppHandle,
     action: String,
-    confirmed: bool,
 ) -> Result<String, String> {
     let canonical = validate_power_action(&action)?;
     let perm_key = power_permission_key(canonical).unwrap_or("pcShutdown");
     let perms = load_permissions(&app);
 
-    match check_confirmed_capability_gate(check_power_permission(&perms, canonical), confirmed) {
-        Err(ConfirmActionGateError::PermissionDisabled) => {
-            let _ = append_audit_entry(
-                &app,
-                perm_key,
-                "Blocked desktop power action",
-                canonical,
-                "denied",
-                Some(&format!("{perm_key} capability is OFF")),
-            );
-            return Err(format!("{perm_key} capability is OFF."));
-        }
+    if !check_power_permission(&perms, canonical) {
+        let _ = append_audit_entry(
+            &app,
+            perm_key,
+            "Blocked desktop power action",
+            canonical,
+            "denied",
+            Some(&format!("{perm_key} capability is OFF")),
+        );
+        return Err(format!("{perm_key} capability is OFF."));
+    }
+
+    let native_confirmed = prompt_native_confirmation(
+        &app,
+        "MJ Assistant — Confirm Power Action",
+        &format_power_confirmation_message(canonical),
+    )
+    .await?;
+
+    match check_confirmed_capability_gate(true, native_confirmed) {
         Err(ConfirmActionGateError::ConfirmationRequired) => {
             let _ = append_audit_entry(
                 &app,
                 perm_key,
-                "Cancelled unconfirmed desktop power action",
+                "Cancelled desktop power action in native dialog",
                 canonical,
                 "cancelled",
-                Some("Explicit spoken or UI confirmation is required for power actions"),
+                Some("User declined native OS confirmation before power action"),
             );
-            return Err("Explicit confirmation is required before running power action.".to_string());
+            return Err("Explicit native confirmation is required before running power action.".to_string());
+        }
+        Err(ConfirmActionGateError::PermissionDisabled) => {
+            return Err(format!("{perm_key} capability is OFF."));
         }
         Ok(()) => {}
     }
@@ -1018,5 +1175,9 @@ mod tests {
             target
         ));
         assert!(!exe_matches_allowlisted_target(None, target));
+        assert!(format_type_text_confirmation_message("Hello MJ").contains("8 characters"));
+        assert!(format_power_confirmation_message("shutdown").contains("shutdown"));
+        assert!(format_force_kill_confirmation_message("C:\\Apps\\Code.exe", 2)
+            .contains("Force-kill"));
     }
 }

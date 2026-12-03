@@ -18,7 +18,7 @@ import {
   type MjDatabaseHandle,
 } from '@mj/database';
 import { AlertMonitor, type PersistedAlertMonitorState } from './alerting.js';
-import { createSessionGuard } from './auth.js';
+import { ServerSessionStore, createSessionGuard, isOriginAllowedForRequest } from './auth.js';
 import { DailyBackupScheduler } from './backupScheduler.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
 import { PermissionsStore } from './permissionsStore.js';
@@ -80,6 +80,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
   const config = options.config ?? loadServerConfig();
   const dbHandle = options.dbHandle ?? createDatabase(config.databaseUrl);
   const repo = new MjDatabaseRepository(dbHandle);
+  repo.markInterruptedStreamingMessages();
   const xaiClient =
     options.xaiClient ??
     new XaiResponsesClient({
@@ -92,24 +93,24 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
   const providerRouter =
     options.providerRouter ??
     new ProviderRouterClient({
-    freeOnlyMode: config.freeOnlyMode,
-    xai: {
-      apiKey: config.xaiApiKey,
-      baseUrl: config.xaiBaseUrl,
-      model: config.xaiTextModel,
-      models: config.availableModels,
-    },
-    ollama: config.aiProviders.ollama,
-    groq: config.aiProviders.groq,
-    gemini: config.aiProviders.gemini,
-    openrouter: config.aiProviders.openrouter,
-    cerebras: config.aiProviders.cerebras,
-    mistral: config.aiProviders.mistral,
-    github: config.aiProviders.github,
-    timeoutMs: config.xaiTimeoutMs,
-    maxRetries: 2,
-    xaiClientOverride: options.xaiClient,
-  });
+      freeOnlyMode: config.freeOnlyMode,
+      xai: {
+        apiKey: config.xaiApiKey,
+        baseUrl: config.xaiBaseUrl,
+        model: config.xaiTextModel,
+        models: config.availableModels,
+      },
+      ollama: config.aiProviders.ollama,
+      groq: config.aiProviders.groq,
+      gemini: config.aiProviders.gemini,
+      openrouter: config.aiProviders.openrouter,
+      cerebras: config.aiProviders.cerebras,
+      mistral: config.aiProviders.mistral,
+      github: config.aiProviders.github,
+      timeoutMs: config.xaiTimeoutMs,
+      maxRetries: 2,
+      xaiClientOverride: options.xaiClient,
+    });
   const settingsStore = new RuntimeSettingsStore(repo, config, providerRouter);
   const permissionsStore = new PermissionsStore(repo);
   const shortcutsStore = new ShortcutsStore(repo);
@@ -177,7 +178,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
         }
         : false),
     bodyLimit: 256 * 1024,
-    trustProxy: config.appEnv === 'production',
+    trustProxy:
+      typeof config.trustProxy === 'number'
+        ? (_address: string, hop: number) => hop <= (config.trustProxy as number)
+        : config.trustProxy,
   });
 
   await app.register(helmet, {
@@ -203,9 +207,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
   });
 
   await app.register(cors, {
-    origin: (origin, callback) => {
-      if (!origin || config.corsOrigins.includes(origin)) {
-        callback(null, true);
+    delegator: (request, callback) => {
+      const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+      if (!origin || isOriginAllowedForRequest(origin, request, config)) {
+        callback(null, {
+          origin: true,
+          credentials: true,
+          methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+          allowedHeaders: ['Content-Type', 'Authorization', 'X-MJ-CSRF', 'X-MJ-Auth-Transport'],
+        });
         return;
       }
       callback(
@@ -215,11 +225,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
           statusCode: 403,
           message: 'Origin not permitted by CORS policy.',
         }),
-        false,
+        { origin: false },
       );
     },
-    credentials: true,
-    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
   });
 
   await app.register(cookie);
@@ -239,7 +247,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
     },
   });
 
-  const requireSession = createSessionGuard(config);
+  const sessionStore = new ServerSessionStore(repo);
+  const requireSession = createSessionGuard(config, sessionStore);
 
   registerHealthRoutes(app, {
     config,
@@ -251,7 +260,13 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
     providerRouter,
     voiceTracker,
   });
-  registerAuthRoutes(app, config);
+  registerAuthRoutes(app, {
+    config,
+    repo,
+    alertMonitor,
+    sessionStore,
+    requireSession,
+  });
   registerSettingsRoutes(app, { settingsStore, requireSession });
   registerUsageRoutes(app, {
     config,
@@ -342,7 +357,19 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<MjS
         });
       }
 
-      const safeRel = decodeURIComponent(urlPath).replace(/^\/+/, '');
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(urlPath);
+      } catch {
+        throw new AppError({
+          code: ErrorCodes.VALIDATION_ERROR,
+          category: 'validation',
+          statusCode: 400,
+          requestId: request.id,
+          message: 'Malformed URL encoding in static asset path.',
+        });
+      }
+      const safeRel = decodedPath.replace(/^\/+/, '');
       const candidate = resolve(distRoot, safeRel);
       const insideDist =
         candidate === distRoot || candidate.startsWith(`${distRoot}${sep}`);

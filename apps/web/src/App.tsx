@@ -250,13 +250,13 @@ export function App() {
           await tauriWindowAction(action.action);
           break;
         case 'type_text':
-          await tauriTypeText(action.text, true);
+          await tauriTypeText(action.text);
           break;
         case 'press_shortcut':
           await tauriPressShortcut(action.shortcut);
           break;
         case 'power_action':
-          await tauriPowerAction(action.action, true);
+          await tauriPowerAction(action.action);
           break;
       }
     } catch {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import blockedExecutablesPolicy from '../policy/blocked-executables.json' with { type: 'json' };
 
 export type OsCapabilityKey =
   | 'appOpening'
@@ -370,67 +371,16 @@ export const ADMIN_PRIVILEGE_POLICY = {
     'System-wide machine administration (writing under C:\\Windows or C:\\Program Files, installing machine-wide software, or reading protected system/other-user directories) — intentionally NOT implemented in MJ Assistant.',
 };
 
-const FORBIDDEN_SHELL_EXECUTABLES = new Set([
-  'cmd',
-  'cmd.exe',
-  'powershell',
-  'powershell.exe',
-  'pwsh',
-  'pwsh.exe',
-  'powershell_ise',
-  'powershell_ise.exe',
-  'bash',
-  'bash.exe',
-  'sh',
-  'sh.exe',
-  'wsl',
-  'wsl.exe',
-  'conhost',
-  'conhost.exe',
-  'python',
-  'python.exe',
-  'pythonw',
-  'pythonw.exe',
-  'python3',
-  'python3.exe',
-  'py',
-  'py.exe',
-  'node',
-  'node.exe',
-  'deno',
-  'deno.exe',
-  'bun',
-  'bun.exe',
-  'certutil',
-  'certutil.exe',
-  'mshta',
-  'mshta.exe',
-  'rundll32',
-  'rundll32.exe',
-  'regsvr32',
-  'regsvr32.exe',
-  'wscript',
-  'wscript.exe',
-  'cscript',
-  'cscript.exe',
-  'bitsadmin',
-  'bitsadmin.exe',
-  'msiexec',
-  'msiexec.exe',
-  'forfiles',
-  'forfiles.exe',
-  'pcalua',
-  'pcalua.exe',
-  'control',
-  'control.exe',
-  'hh',
-  'hh.exe',
-  'infdefaultinstall',
-  'infdefaultinstall.exe',
-]);
+export const CANONICAL_FORBIDDEN_EXECUTABLE_STEMS: readonly string[] =
+  blockedExecutablesPolicy.forbiddenExecutableStems;
+export const CANONICAL_FORBIDDEN_SCRIPT_EXTENSIONS: readonly string[] =
+  blockedExecutablesPolicy.forbiddenScriptExtensions;
 
-const FORBIDDEN_SCRIPT_EXT_REGEX =
-  /\.(bat|cmd|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|hta|scr|pif|com|cpl|msc|msi|msp|jar)$/i;
+const FORBIDDEN_SHELL_EXECUTABLES = new Set<string>(
+  CANONICAL_FORBIDDEN_EXECUTABLE_STEMS.flatMap((stem) => [stem, `${stem}.exe`]),
+);
+
+const FORBIDDEN_SCRIPT_EXT_SET = new Set<string>(CANONICAL_FORBIDDEN_SCRIPT_EXTENSIONS);
 
 const SHELL_METACHAR_REGEX = /[|&;`$><\r\n"'\0]/;
 
@@ -438,10 +388,14 @@ export function isForbiddenShellTarget(target: string): boolean {
   const trimmed = target.trim();
   if (!trimmed || SHELL_METACHAR_REGEX.test(trimmed)) return true;
   const normalized = trimmed.replace(/\\/g, '/').toLowerCase();
-  if (normalized.includes('..')) return true;
+  if (normalized.split('/').some((seg) => seg === '..')) return true;
   const baseName = normalized.split('/').pop() ?? normalized;
   if (!baseName) return true;
-  if (FORBIDDEN_SCRIPT_EXT_REGEX.test(baseName)) return true;
+  const lastDot = baseName.lastIndexOf('.');
+  if (lastDot !== -1) {
+    const ext = baseName.slice(lastDot + 1);
+    if (FORBIDDEN_SCRIPT_EXT_SET.has(ext)) return true;
+  }
   return FORBIDDEN_SHELL_EXECUTABLES.has(baseName);
 }
 

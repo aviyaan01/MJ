@@ -69,14 +69,28 @@ export class ApiClientError extends Error {
   }
 }
 
+let inMemoryBearerToken: string | null = null;
+
+export function setClientSessionToken(token: string | null): void {
+  inMemoryBearerToken = token?.trim() || null;
+}
+
+export function getClientSessionToken(): string | null {
+  return inMemoryBearerToken;
+}
+
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
+  const method = (init.method ?? 'GET').toUpperCase();
+  const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
   try {
     response = await fetch(resolveApiUrl(url), {
       ...init,
       credentials: 'include',
       headers: {
         ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(isMutating ? { 'X-MJ-CSRF': '1' } : {}),
+        ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {}),
         ...(init.headers ?? {}),
       },
     });
@@ -131,17 +145,45 @@ export const mjApi = {
 
   getSession: () => requestJson<AuthSessionDTO>('/api/auth/session'),
 
-  login: (passcode?: string) =>
-    requestJson<AuthSessionDTO>('/api/auth/login', {
+  login: async (passcode?: string) => {
+    const isDesktop =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    const res = await requestJson<AuthSessionDTO & { sessionToken?: string }>('/api/auth/login', {
       method: 'POST',
+      headers: isDesktop ? { 'X-MJ-Auth-Transport': 'bearer' } : undefined,
       body: JSON.stringify(passcode !== undefined ? { passcode } : {}),
-    }),
+    });
+    if (res.sessionToken) {
+      setClientSessionToken(res.sessionToken);
+    }
+    return res;
+  },
 
-  logout: () =>
-    requestJson<AuthSessionDTO>('/api/auth/logout', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    }),
+  logout: async () => {
+    try {
+      return await requestJson<AuthSessionDTO>('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+    } finally {
+      setClientSessionToken(null);
+    }
+  },
+
+  revokeAllSessions: async () => {
+    try {
+      return await requestJson<{ revoked: boolean; revokedCount: number }>(
+        '/api/auth/revoke-all',
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        },
+      );
+    } finally {
+      setClientSessionToken(null);
+    }
+  },
 
   listConversations: (query?: string) => {
     const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
@@ -361,7 +403,6 @@ export const mjApi = {
     name: string;
     args: Record<string, unknown>;
     conversationId?: string;
-    confirmed?: boolean;
   }) =>
     requestJson<{
       ok: boolean;

@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   AppWindow,
   Bell,
@@ -30,6 +30,7 @@ import { mjApi } from '../api/client.js';
 import {
   isTauriDesktop,
   readBrowserTelemetry,
+  tauriGetNativeAllowlist,
   tauriGetNativeTelemetry,
   tauriNativeApproveDomain,
   tauriNativePickApprovedApp,
@@ -90,6 +91,46 @@ export function DesktopView({
   const approvedApps = allowlist.filter((a) => a.kind === 'app');
   const approvedFolders = allowlist.filter((a) => a.kind === 'folder');
   const approvedDomains = allowlist.filter((a) => a.kind === 'web_domain');
+
+  const [allowlistDivergenceCount, setAllowlistDivergenceCount] = useState(0);
+
+  useEffect(() => {
+    if (!inTauri) {
+      setAllowlistDivergenceCount(0);
+      return;
+    }
+    let cancelled = false;
+    void tauriGetNativeAllowlist()
+      .then((native) => {
+        if (cancelled) return;
+        const norm = (s: string) => s.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const serverApps = new Set(approvedApps.map((a) => norm(a.target)));
+        const nativeApps = new Set(native.approvedApps.map(norm));
+        const serverFolders = new Set(approvedFolders.map((f) => norm(f.target)));
+        const nativeFolders = new Set(native.approvedFolders.map(norm));
+        const serverDomains = new Set(approvedDomains.map((d) => d.target.trim().toLowerCase()));
+        const nativeDomains = new Set(native.approvedDomains.map((d) => d.trim().toLowerCase()));
+
+        const diffCount = (a: Set<string>, b: Set<string>) => {
+          let diffs = 0;
+          for (const item of a) if (!b.has(item)) diffs += 1;
+          for (const item of b) if (!a.has(item)) diffs += 1;
+          return diffs;
+        };
+
+        setAllowlistDivergenceCount(
+          diffCount(serverApps, nativeApps) +
+            diffCount(serverFolders, nativeFolders) +
+            diffCount(serverDomains, nativeDomains),
+        );
+      })
+      .catch(() => {
+        // Ignore if native bridge unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inTauri, allowlist]);
 
   const handleRefreshTelemetry = async () => {
     setLoadingTelemetry(true);
@@ -234,7 +275,7 @@ export function DesktopView({
         return;
       }
 
-      const summary = await tauriOrganizeApprovedFolder(folder, confirmFileWrite);
+      const summary = await tauriOrganizeApprovedFolder(folder);
       setConfirmFileWrite(false);
       setActionResult({
         tone: 'good',
@@ -418,6 +459,18 @@ export function DesktopView({
           </button>
         </div>
       </header>
+
+      {allowlistDivergenceCount > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+        >
+          <strong>Allowlist sync warning:</strong> Server SQLite allowlist and Rust native desktop
+          allowlist differ by {allowlistDivergenceCount} entr
+          {allowlistDivergenceCount === 1 ? 'y' : 'ies'}. Desktop actions require approval in BOTH
+          stores until synced.
+        </div>
+      )}
 
       {actionResult && (
         <div

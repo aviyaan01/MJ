@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   DEFAULT_TOOL_CONFIRMATION_TIMEOUT_MS,
   parseVoiceConfirmationDecision,
@@ -6,9 +6,32 @@ import {
 } from '@mj/shared';
 import type { ToolConfirmDecision, ToolExecutionResult } from '@mj/ai';
 
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(obj[k])}`).join(',')}}`;
+}
+
+export function hashToolConfirmationArgs(args: Record<string, unknown>): string {
+  return createHash('sha256').update(stableSerialize(args)).digest('hex');
+}
+
+interface ConfirmationBinding {
+  toolName: string;
+  argsHash: string;
+  conversationId?: string;
+}
+
 interface WaitablePendingEntry {
   kind: 'waitable';
   dto: PendingToolConfirmationDTO;
+  binding: ConfirmationBinding;
   resolve: (decision: ToolConfirmDecision) => void;
   timer: NodeJS.Timeout;
 }
@@ -16,8 +39,9 @@ interface WaitablePendingEntry {
 interface ActionPendingEntry {
   kind: 'action';
   dto: PendingToolConfirmationDTO;
-  executeOnApprove: () => Promise<ToolExecutionResult>;
-  onCancelAudit: (timedOut: boolean) => Promise<void>;
+  binding: ConfirmationBinding;
+  executeOnApprove: (meta: { viaVoice: boolean; spokenText?: string }) => Promise<ToolExecutionResult>;
+  onCancelAudit: (timedOut: boolean, viaVoice?: boolean) => Promise<void>;
   timer: NodeJS.Timeout;
 }
 
@@ -132,9 +156,16 @@ export class ToolConfirmationManager {
     }, this.timeoutMs);
     timer.unref();
 
+    const binding: ConfirmationBinding = {
+      toolName: params.toolName,
+      argsHash: hashToolConfirmationArgs(params.args),
+      ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+    };
+
     const entry: WaitablePendingEntry = {
       kind: 'waitable',
       dto,
+      binding,
       resolve: (decision) => {
         if (settled) return;
         settled = true;
@@ -165,23 +196,29 @@ export class ToolConfirmationManager {
     conversationId?: string;
     channel: 'chat' | 'voice';
     callId?: string;
-    executeOnApprove: () => Promise<ToolExecutionResult>;
-    onCancelAudit: (timedOut: boolean) => Promise<void>;
+    executeOnApprove: (meta: { viaVoice: boolean; spokenText?: string }) => Promise<ToolExecutionResult>;
+    onCancelAudit: (timedOut: boolean, viaVoice?: boolean) => Promise<void>;
   }): PendingToolConfirmationDTO {
     const dto = this.buildDto(params);
+    const binding: ConfirmationBinding = {
+      toolName: params.toolName,
+      argsHash: hashToolConfirmationArgs(params.args),
+      ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+    };
 
     const timer = setTimeout(() => {
       if (!this.pending.has(dto.confirmationId)) return;
       this.pending.delete(dto.confirmationId);
       this.timedOutTombstones.set(dto.confirmationId, Date.now() + 60_000);
       this.pruneTombstones();
-      void params.onCancelAudit(true).catch(() => {});
+      void params.onCancelAudit(true, false).catch(() => {});
     }, this.timeoutMs);
     timer.unref();
 
     this.pending.set(dto.confirmationId, {
       kind: 'action',
       dto,
+      binding,
       executeOnApprove: params.executeOnApprove,
       onCancelAudit: params.onCancelAudit,
       timer,
@@ -194,6 +231,9 @@ export class ToolConfirmationManager {
     confirmationId: string;
     decision?: 'approve' | 'cancel';
     spokenText?: string;
+    conversationId?: string;
+    toolName?: string;
+    args?: Record<string, unknown>;
   }): Promise<ResolveConfirmationResult> {
     this.pruneTombstones();
     const entry = this.pending.get(params.confirmationId);
@@ -204,6 +244,30 @@ export class ToolConfirmationManager {
       return { resolved: false, status: 'not_found' };
     }
 
+    // Reject expired confirmations even if the timer hasn't fired yet.
+    if (Date.now() > Date.parse(entry.dto.expiresAt)) {
+      clearTimeout(entry.timer);
+      this.pending.delete(params.confirmationId);
+      this.timedOutTombstones.set(params.confirmationId, Date.now() + 60_000);
+      return { resolved: false, status: 'timed_out' };
+    }
+
+    // Verify binding to (toolName, argsHash, conversationId) whenever provided.
+    if (params.toolName && params.toolName.trim() !== entry.binding.toolName) {
+      return { resolved: false, status: 'not_found' };
+    }
+    if (
+      params.conversationId &&
+      entry.binding.conversationId &&
+      params.conversationId !== entry.binding.conversationId
+    ) {
+      return { resolved: false, status: 'not_found' };
+    }
+    if (params.args && hashToolConfirmationArgs(params.args) !== entry.binding.argsHash) {
+      return { resolved: false, status: 'not_found' };
+    }
+
+    const viaVoice = Boolean(!params.decision && params.spokenText);
     let chosenDecision: 'approve' | 'cancel' | null = params.decision ?? null;
     if (!chosenDecision && params.spokenText) {
       chosenDecision = parseVoiceConfirmationDecision(params.spokenText);
@@ -217,6 +281,7 @@ export class ToolConfirmationManager {
       };
     }
 
+    // Single-use: remove BEFORE running any async execution so replays fail immediately.
     clearTimeout(entry.timer);
     this.pending.delete(params.confirmationId);
 
@@ -232,7 +297,7 @@ export class ToolConfirmationManager {
     }
 
     if (chosenDecision === 'cancel') {
-      await entry.onCancelAudit(false);
+      await entry.onCancelAudit(false, viaVoice);
       return {
         resolved: true,
         mode: 'action',
@@ -247,7 +312,10 @@ export class ToolConfirmationManager {
       };
     }
 
-    const execution = await entry.executeOnApprove();
+    const execution = await entry.executeOnApprove({
+      viaVoice,
+      ...(params.spokenText ? { spokenText: params.spokenText } : {}),
+    });
     return {
       resolved: true,
       mode: 'action',

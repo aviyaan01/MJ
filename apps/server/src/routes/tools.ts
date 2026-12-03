@@ -49,6 +49,7 @@ export function buildServerToolExecutionContext(
     channel: 'chat' | 'voice';
     conversationId?: string;
     confirmed?: boolean;
+    turnState?: import('@mj/ai').ToolTurnGuardState;
     requestConfirmation?: ToolExecutionContext['requestConfirmation'];
   },
 ): ToolExecutionContext {
@@ -58,6 +59,8 @@ export function buildServerToolExecutionContext(
     channel: options.channel,
     ...(options.conversationId ? { conversationId: options.conversationId } : {}),
     ...(options.confirmed !== undefined ? { confirmed: options.confirmed } : {}),
+    serverFileToolsEnabled: deps.config?.enableServerFileTools ?? true,
+    ...(options.turnState ? { turnState: options.turnState } : {}),
     getPermissions: () => deps.permissionsStore.getPermissions(),
     recordAuditLog: (entry) => deps.repo.recordAuditLog(entry),
     listAllowlist: (kind) => deps.repo.listAllowlist(kind),
@@ -133,10 +136,12 @@ export function registerToolRoutes(app: FastifyInstance, deps: ToolRouteDeps): v
   app.post('/api/voice/tools/execute', { preHandler: deps.requireSession }, async (request) => {
     const body = validateInput(ExecuteVoiceToolSchema, request.body ?? {});
 
+    // Never trust a client-supplied `confirmed` flag. Confirmation-gated tools
+    // may only execute via a server-issued pending confirmationId resolved at /api/tools/confirm.
     const ctx = buildServerToolExecutionContext(deps, {
       channel: 'voice',
       conversationId: body.conversationId,
-      confirmed: body.confirmed === true,
+      confirmed: false,
     });
 
     const outcome = await executeToolCallSafely(
@@ -162,8 +167,18 @@ export function registerToolRoutes(app: FastifyInstance, deps: ToolRouteDeps): v
         conversationId: body.conversationId,
         channel: 'voice',
         callId: body.callId,
-        executeOnApprove: () =>
-          executeToolCallSafely(
+        executeOnApprove: async (meta) => {
+          if (meta.viaVoice) {
+            await deps.repo.recordAuditLog({
+              capability: requiredPermission,
+              action: `Confirmed AI tool "${tool?.name ?? body.name}" via voice`,
+              target,
+              outcome: 'allowed',
+              source: 'server',
+              detail: 'channel=voice; spoken confirmation approved',
+            });
+          }
+          return executeToolCallSafely(
             deps.toolRegistry,
             { name: body.name, args: argsObj },
             buildServerToolExecutionContext(deps, {
@@ -171,8 +186,9 @@ export function registerToolRoutes(app: FastifyInstance, deps: ToolRouteDeps): v
               conversationId: body.conversationId,
               confirmed: true,
             }),
-          ),
-        onCancelAudit: async (timedOut) => {
+          );
+        },
+        onCancelAudit: async (timedOut, viaVoice) => {
           await deps.repo.recordAuditLog({
             capability: requiredPermission,
             action: timedOut
@@ -183,7 +199,9 @@ export function registerToolRoutes(app: FastifyInstance, deps: ToolRouteDeps): v
             source: 'server',
             detail: timedOut
               ? `Confirmation timed out after ${Math.round(deps.confirmationManager.getTimeoutMs() / 1000)} seconds.`
-              : 'User cancelled tool confirmation.',
+              : viaVoice
+                ? 'channel=voice; user cancelled tool confirmation by voice.'
+                : 'User cancelled tool confirmation.',
           });
         },
       });
@@ -203,6 +221,8 @@ export function registerToolRoutes(app: FastifyInstance, deps: ToolRouteDeps): v
       confirmationId: body.confirmationId,
       decision: body.decision,
       spokenText: body.spokenText,
+      conversationId: body.conversationId,
+      toolName: body.toolName,
     });
 
     if (!resolved.resolved) {

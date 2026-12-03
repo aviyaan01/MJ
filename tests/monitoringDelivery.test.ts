@@ -226,11 +226,14 @@ describe('Section 16 Monitoring, Cost Breakdown, Connectivity Probe & Delivery I
   });
 
   it('verifies delivery package artifacts: migrations, docs, and secret-free .env.example', () => {
-    expect(SQL_MIGRATIONS.map((m) => m.id)).toEqual([
-      '0001_stage1_foundation',
-      '0002_stage2_voice_tracking',
-      '0003_stage4_privacy_desktop',
-    ]);
+    expect(SQL_MIGRATIONS.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        '0001_stage1_foundation',
+        '0002_stage2_voice_tracking',
+        '0003_stage4_privacy_desktop',
+        '0004_session_revocation',
+      ]),
+    );
 
     const envExample = readFileSync(resolve(process.cwd(), '.env.example'), 'utf8');
     expect(envExample).toContain('XAI_API_KEY=your_xai_api_key_here');

@@ -92,52 +92,76 @@ export class MjDatabaseRepository {
 
   public async listConversations(search?: string): Promise<ConversationDTO[]> {
     try {
-      const rows = await this.handle.db
-        .select()
-        .from(conversations)
-        .orderBy(desc(conversations.updatedAt));
+      const normalizedSearch = search?.trim() ?? '';
+      const hasSearch = normalizedSearch.length > 0;
+      const escapedSearch = normalizedSearch.replace(/[\\%_]/g, '\\$&');
+      const likePattern = `%${escapedSearch}%`;
 
-      const allMessages = await this.handle.db
-        .select({
-          conversationId: messages.conversationId,
-          content: messages.content,
-          createdAt: messages.createdAt,
-        })
-        .from(messages)
-        .orderBy(asc(messages.createdAt));
+      const baseQuery = `
+        SELECT
+          c.id AS id,
+          c.title AS title,
+          c.model AS model,
+          c.created_at AS createdAt,
+          c.updated_at AS updatedAt,
+          COALESCE(mc.cnt, 0) AS messageCount,
+          (
+            SELECT m2.content
+            FROM messages m2
+            WHERE m2.conversation_id = c.id AND LENGTH(TRIM(m2.content)) > 0
+            ORDER BY m2.created_at DESC, m2.rowid DESC
+            LIMIT 1
+          ) AS lastContent
+        FROM conversations c
+        LEFT JOIN (
+          SELECT conversation_id, COUNT(*) AS cnt
+          FROM messages
+          GROUP BY conversation_id
+        ) mc ON mc.conversation_id = c.id
+      `;
 
-      const statsByConv = new Map<string, { count: number; lastPreview: string }>();
-      for (const msg of allMessages) {
-        const current = statsByConv.get(msg.conversationId) ?? { count: 0, lastPreview: '' };
-        const clean = msg.content.replace(/\s+/g, ' ').trim();
-        current.count += 1;
-        if (clean) {
-          current.lastPreview = clean.length > 96 ? `${clean.slice(0, 93)}...` : clean;
-        }
-        statsByConv.set(msg.conversationId, current);
-      }
+      type ConvListRow = {
+        id: string;
+        title: string;
+        model: string;
+        createdAt: string;
+        updatedAt: string;
+        messageCount: number;
+        lastContent: string | null;
+      };
 
-      const normalizedSearch = search?.trim().toLowerCase() ?? '';
-      const mapped = rows.map((row) => {
-        const stats = statsByConv.get(row.id);
+      const rows = (
+        hasSearch
+          ? this.handle.sqlite
+              .prepare(
+                `SELECT * FROM (${baseQuery}) sub
+                 WHERE LOWER(sub.title) LIKE LOWER(?) ESCAPE '\\'
+                    OR LOWER(COALESCE(sub.lastContent, '')) LIKE LOWER(?) ESCAPE '\\'
+                 ORDER BY sub.updatedAt DESC`,
+              )
+              .all(likePattern, likePattern)
+          : this.handle.sqlite
+              .prepare(`${baseQuery} ORDER BY c.updated_at DESC`)
+              .all()
+      ) as ConvListRow[];
+
+      return rows.map((row) => {
+        const clean = row.lastContent ? row.lastContent.replace(/\s+/g, ' ').trim() : '';
+        const preview = clean
+          ? clean.length > 96
+            ? `${clean.slice(0, 93)}...`
+            : clean
+          : undefined;
         return {
           id: row.id,
           title: row.title,
           model: row.model,
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
-          messageCount: stats?.count ?? 0,
-          ...(stats?.lastPreview ? { lastMessagePreview: stats.lastPreview } : {}),
+          messageCount: Number(row.messageCount ?? 0),
+          ...(preview ? { lastMessagePreview: preview } : {}),
         };
       });
-
-      if (!normalizedSearch) return mapped;
-
-      return mapped.filter(
-        (conv) =>
-          conv.title.toLowerCase().includes(normalizedSearch) ||
-          (conv.lastMessagePreview?.toLowerCase().includes(normalizedSearch) ?? false),
-      );
     } catch (err) {
       throw mapDatabaseError(err, 'query');
     }
@@ -158,7 +182,7 @@ export class MjDatabaseRepository {
         .select()
         .from(messages)
         .where(eq(messages.conversationId, conversationId))
-        .orderBy(asc(messages.createdAt));
+        .orderBy(asc(messages.createdAt), sql`rowid ASC`);
 
       const lastMsg = msgRows[msgRows.length - 1];
       const previewClean = lastMsg?.content.replace(/\s+/g, ' ').trim();
@@ -368,7 +392,7 @@ export class MjDatabaseRepository {
         })
         .from(messages)
         .where(eq(messages.conversationId, conversationId))
-        .orderBy(asc(messages.createdAt));
+        .orderBy(asc(messages.createdAt), sql`rowid ASC`);
 
       const excluded = new Set(options?.excludeMessageIds ?? []);
       const completed = rows
@@ -378,8 +402,35 @@ export class MjDatabaseRepository {
         )
         .map((row) => ({ role: row.role, content: row.content }));
 
-      if (completed.length <= maxTurns) return completed;
-      return completed.slice(completed.length - maxTurns);
+      // Merge consecutive same-role turns so providers (Gemini/OpenAI-compatible)
+      // never receive two user or two assistant turns in a row.
+      const merged: Array<{ role: MessageRole; content: string }> = [];
+      for (const turn of completed) {
+        const prev = merged[merged.length - 1];
+        if (prev && prev.role === turn.role) {
+          prev.content = `${prev.content}\n\n${turn.content}`;
+        } else {
+          merged.push({ role: turn.role, content: turn.content });
+        }
+      }
+
+      if (merged.length <= maxTurns) return merged;
+      return merged.slice(merged.length - maxTurns);
+    } catch (err) {
+      throw mapDatabaseError(err, 'query');
+    }
+  }
+
+  public markInterruptedStreamingMessages(): number {
+    try {
+      const res = this.handle.sqlite
+        .prepare(
+          `UPDATE messages
+           SET status = 'error', error_code = 'INTERRUPTED'
+           WHERE status = 'streaming'`,
+        )
+        .run() as { changes?: number };
+      return Number(res?.changes ?? 0);
     } catch (err) {
       throw mapDatabaseError(err, 'query');
     }
@@ -782,6 +833,59 @@ export class MjDatabaseRepository {
         allowlist,
         auditLogs,
       };
+    } catch (err) {
+      throw mapDatabaseError(err, 'query');
+    }
+  }
+
+  public createSession(sid: string, mode: string, expiresAt: string): void {
+    try {
+      const now = new Date().toISOString();
+      this.handle.sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO sessions (sid, mode, created_at, expires_at, revoked_at)
+           VALUES (?, ?, ?, ?, NULL)`,
+        )
+        .run(sid, mode, now, expiresAt);
+    } catch (err) {
+      throw mapDatabaseError(err, 'query');
+    }
+  }
+
+  public isSessionActive(sid: string): boolean {
+    try {
+      const now = new Date().toISOString();
+      const row = this.handle.sqlite
+        .prepare(
+          `SELECT sid FROM sessions
+           WHERE sid = ? AND revoked_at IS NULL AND expires_at > ?
+           LIMIT 1`,
+        )
+        .get(sid, now) as { sid?: string } | undefined;
+      return Boolean(row?.sid);
+    } catch (err) {
+      throw mapDatabaseError(err, 'query');
+    }
+  }
+
+  public revokeSession(sid: string): void {
+    try {
+      const now = new Date().toISOString();
+      this.handle.sqlite
+        .prepare(`UPDATE sessions SET revoked_at = ? WHERE sid = ? AND revoked_at IS NULL`)
+        .run(now, sid);
+    } catch (err) {
+      throw mapDatabaseError(err, 'query');
+    }
+  }
+
+  public revokeAllSessions(): number {
+    try {
+      const now = new Date().toISOString();
+      const res = this.handle.sqlite
+        .prepare(`UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL`)
+        .run(now) as { changes?: number };
+      return Number(res?.changes ?? 0);
     } catch (err) {
       throw mapDatabaseError(err, 'query');
     }

@@ -107,4 +107,28 @@ export const SQL_MIGRATIONS: SqlMigration[] = [
         ON privileged_audit_logs (timestamp DESC);
     `,
   },
+  {
+    id: '0004_session_revocation',
+    description: 'Create sessions table for server-side session revocation and revoke-all',
+    sql: `
+      CREATE TABLE IF NOT EXISTS sessions (
+        sid TEXT PRIMARY KEY NOT NULL,
+        mode TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_expires_at
+        ON sessions (expires_at);
+    `,
+  },
+  {
+    id: '0005_messages_ordering_index',
+    description: 'Add composite index on messages(conversation_id, created_at, id) for deterministic ordering',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_created_id
+        ON messages (conversation_id, created_at ASC, id ASC);
+    `,
+  },
 ];

@@ -38,6 +38,10 @@ export interface ServerConfig {
   accessPasscode: string;
   passcodeRequired: boolean;
   serveWebDist: boolean;
+  publicOrigin?: string;
+  trustProxy: boolean | number | string | string[];
+  requireCsrfHeader: boolean;
+  enableServerFileTools: boolean;
   cookieSameSite: 'lax' | 'strict' | 'none';
   cookieDomain?: string;
   alerting: AlertingConfig;
@@ -207,9 +211,9 @@ export function loadServerConfig(envOverrides?: Record<string, string | undefine
   const authSecretEphemeral = !hasValidAuthSecret;
 
   const accessPasscode = (env.APP_ACCESS_PASSCODE ?? '').trim();
-  if (appEnv === 'production' && accessPasscode.length < 8) {
+  if (appEnv === 'production' && accessPasscode.length < 12) {
     throw new Error(
-      'APP_ACCESS_PASSCODE (min 8 characters) is required when APP_ENV=production.',
+      'APP_ACCESS_PASSCODE (min 12 characters) is required when APP_ENV=production.',
     );
   }
   const passcodeRequired = accessPasscode.length > 0;
@@ -259,6 +263,45 @@ export function loadServerConfig(envOverrides?: Record<string, string | undefine
   const rawServeWeb = (env.SERVE_WEB_DIST ?? '').trim().toLowerCase();
   const serveWebDist =
     rawServeWeb === 'true' ? true : rawServeWeb === 'false' ? false : appEnv === 'production';
+
+  const rawPublicOrigin = (env.PUBLIC_ORIGIN ?? '').trim().replace(/\/+$/, '');
+  const publicOrigin = rawPublicOrigin || undefined;
+
+  const rawTrustProxy = (env.TRUST_PROXY ?? '').trim();
+  let trustProxy: ServerConfig['trustProxy'] = false;
+  if (rawTrustProxy) {
+    const lower = rawTrustProxy.toLowerCase();
+    if (lower === 'true') {
+      trustProxy = true;
+    } else if (lower === 'false' || lower === '0') {
+      trustProxy = false;
+    } else if (/^\d+$/.test(rawTrustProxy)) {
+      trustProxy = Number(rawTrustProxy);
+    } else if (rawTrustProxy.includes(',')) {
+      trustProxy = rawTrustProxy
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else {
+      trustProxy = rawTrustProxy;
+    }
+  }
+
+  const rawRequireCsrf = (env.REQUIRE_CSRF_HEADER ?? '').trim().toLowerCase();
+  const requireCsrfHeader =
+    rawRequireCsrf === 'true'
+      ? true
+      : rawRequireCsrf === 'false'
+        ? false
+        : appEnv !== 'test';
+
+  const rawEnableFileTools = (env.ENABLE_SERVER_FILE_TOOLS ?? '').trim().toLowerCase();
+  const enableServerFileTools =
+    rawEnableFileTools === 'true'
+      ? true
+      : rawEnableFileTools === 'false'
+        ? false
+        : appEnv !== 'production';
 
   const rawSameSite = (env.COOKIE_SAME_SITE ?? 'lax').trim().toLowerCase();
   const cookieSameSite: ServerConfig['cookieSameSite'] =
@@ -461,6 +504,10 @@ export function loadServerConfig(envOverrides?: Record<string, string | undefine
     accessPasscode,
     passcodeRequired,
     serveWebDist,
+    ...(publicOrigin ? { publicOrigin } : {}),
+    trustProxy,
+    requireCsrfHeader,
+    enableServerFileTools,
     cookieSameSite,
     ...(cookieDomain ? { cookieDomain } : {}),
     alerting,

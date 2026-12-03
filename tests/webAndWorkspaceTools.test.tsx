@@ -453,7 +453,8 @@ describe('Web Search, Weather, YouTube, Approved Folder & In-App Clipboard Tools
     );
     expect(desktopRs).toContain('pub fn desktop_open_folder');
     expect(desktopRs).toContain('approved_folders');
-    expect(desktopRs).toContain('confirmed: bool');
+    expect(desktopRs).toContain('prompt_native_confirmation');
+    expect(desktopRs).not.toContain('confirmed: bool');
     expect(libRs).toContain('desktop_actions::desktop_open_folder');
   });
 

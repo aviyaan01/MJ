@@ -1,5 +1,18 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   ALLOWLISTED_DESKTOP_SHORTCUTS,
   ErrorCodes,
@@ -15,8 +28,74 @@ import {
 import { toGeminiLiveParametersSchema, zodToToolJsonSchema } from './schema.js';
 import type { MjToolDefinition, ToolExecutionContext } from './types.js';
 
-function normalizePath(input: string): string {
-  return resolve(input).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const IS_WIN32 = process.platform === 'win32';
+const MAX_APPROVED_FILE_READ_BYTES = 5 * 1024 * 1024; // 5 MB stat cap before opening
+
+function normalizeForCompare(realPath: string): string {
+  const resolved = resolve(realPath);
+  return IS_WIN32 ? resolved.toLowerCase() : resolved;
+}
+
+function isRealSubpath(parentReal: string, childReal: string): boolean {
+  const rel = relative(normalizeForCompare(parentReal), normalizeForCompare(childReal));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function resolveRealPathAllowingMissingLeaf(rawPath: string): string {
+  const abs = resolve(rawPath);
+  if (existsSync(abs)) {
+    return realpathSync(abs);
+  }
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    missingSegments.unshift(basename(cursor));
+    cursor = parent;
+  }
+  const realBase = realpathSync(cursor);
+  return join(realBase, ...missingSegments);
+}
+
+export function isSensitiveFilePath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  const base = norm.split('/').pop() ?? '';
+
+  if (
+    base === '.env' ||
+    base.startsWith('.env.') ||
+    base.endsWith('.pem') ||
+    base.endsWith('.key') ||
+    base.endsWith('.p12') ||
+    base.endsWith('.pfx') ||
+    base.endsWith('.kdbx') ||
+    base.startsWith('id_rsa') ||
+    base.startsWith('id_ed25519') ||
+    base.startsWith('id_ecdsa') ||
+    base === 'authorized_keys' ||
+    base === 'known_hosts' ||
+    base.includes('credentials') ||
+    base.includes('secrets')
+  ) {
+    return true;
+  }
+
+  const sensitiveSegments = [
+    '/.ssh/',
+    '/.aws/',
+    '/.gnupg/',
+    '/.git/config',
+    '/chrome/user data/',
+    '/edge/user data/',
+    '/firefox/profiles/',
+    '/brave-browser/user data/',
+    '/login data',
+    '/cookies',
+  ];
+  return sensitiveSegments.some((seg) => norm.includes(seg));
 }
 
 async function validateFolderInsideAllowlist(
@@ -26,6 +105,16 @@ async function validateFolderInsideAllowlist(
   | { ok: true; resolvedPath: string }
   | { ok: false; errorCode: string; detail: string; target: string }
 > {
+  if (ctx.serverFileToolsEnabled === false) {
+    return {
+      ok: false,
+      errorCode: ErrorCodes.PERMISSION_DENIED,
+      detail:
+        'Server-side file tools are disabled in production/remote mode. Use the local Tauri Desktop Companion for local PC files.',
+      target: targetPath,
+    };
+  }
+
   const cleaned = targetPath.trim();
   if (!cleaned) {
     return {
@@ -44,12 +133,35 @@ async function validateFolderInsideAllowlist(
     };
   }
 
-  const resolvedPath = resolve(cleaned);
-  const resolvedNorm = normalizePath(resolvedPath);
+  let realTarget: string;
+  try {
+    realTarget = resolveRealPathAllowingMissingLeaf(cleaned);
+  } catch {
+    return {
+      ok: false,
+      errorCode: ErrorCodes.UNAPPROVED_TARGET,
+      detail: 'Target path could not be resolved safely.',
+      target: cleaned,
+    };
+  }
+
+  if (isProtectedSystemPath(realTarget)) {
+    return {
+      ok: false,
+      errorCode: ErrorCodes.UNAPPROVED_TARGET,
+      detail: 'Resolved target points to a protected OS path.',
+      target: cleaned,
+    };
+  }
+
   const approvedFolders = await ctx.listAllowlist('folder');
   const insideApproved = approvedFolders.some((entry) => {
-    const allowedNorm = normalizePath(entry.target);
-    return resolvedNorm === allowedNorm || resolvedNorm.startsWith(`${allowedNorm}/`);
+    try {
+      const realAllowed = resolveRealPathAllowingMissingLeaf(entry.target);
+      return isRealSubpath(realAllowed, realTarget);
+    } catch {
+      return false;
+    }
   });
 
   if (!insideApproved) {
@@ -61,8 +173,52 @@ async function validateFolderInsideAllowlist(
     };
   }
 
-  return { ok: true, resolvedPath };
+  return { ok: true, resolvedPath: realTarget };
 }
+
+const YOUTUBE_RATE_LIMIT_MAX_PER_MIN = 5;
+const YOUTUBE_RATE_LIMIT_WINDOW_MS = 60_000;
+const youtubeOpensByConversation = new Map<string, number[]>();
+
+export function resetYouTubeRateLimitForTests(): void {
+  youtubeOpensByConversation.clear();
+}
+
+function checkYouTubeRateLimit(
+  conversationId: string | undefined,
+): { ok: true } | { ok: false; errorCode: string; detail: string; target: string } {
+  const key = conversationId?.trim() || '__global__';
+  const now = Date.now();
+  const recent = (youtubeOpensByConversation.get(key) ?? []).filter(
+    (ts) => now - ts < YOUTUBE_RATE_LIMIT_WINDOW_MS,
+  );
+  if (recent.length >= YOUTUBE_RATE_LIMIT_MAX_PER_MIN) {
+    youtubeOpensByConversation.set(key, recent);
+    return {
+      ok: false,
+      errorCode: ErrorCodes.RATE_LIMITED,
+      detail: `YouTube open rate limit reached (${YOUTUBE_RATE_LIMIT_MAX_PER_MIN} opens per minute per conversation).`,
+      target: 'youtube',
+    };
+  }
+  recent.push(now);
+  youtubeOpensByConversation.set(key, recent);
+  return { ok: true };
+}
+
+const CONFIRM_DESKTOP_SHORTCUTS = new Set<string>([
+  'Ctrl+X',
+  'Ctrl+V',
+  'Ctrl+A',
+  'Ctrl+S',
+  'Ctrl+W',
+  'Ctrl+Z',
+  'Ctrl+Y',
+  'Alt+Left',
+  'Alt+Right',
+  'Win+M',
+  'Win+D',
+]);
 
 function defineTool<
   TSchema extends z.ZodObject<Record<string, z.ZodTypeAny>>,
@@ -253,24 +409,62 @@ export function createBuiltinTools(): Array<MjToolDefinition<any>> {
       maxChars: z.number().int().min(100).max(16000).optional(),
     }),
     risk: 'safe',
+    untrustedOutput: true,
     requiredPermission: 'fileRead',
     getTarget: (args) => args.path,
     summarizeAction: (args) => `Read file "${args.path}"`,
-    validatePreflight: async (args, ctx) => validateFolderInsideAllowlist(args.path, ctx),
-    execute: async (args) => {
-      const target = resolve(args.path.trim());
-      const stats = statSync(target);
-      if (!stats.isFile()) {
+    validatePreflight: async (args, ctx) => {
+      const check = await validateFolderInsideAllowlist(args.path, ctx);
+      if (!check.ok) return check;
+      if (isSensitiveFilePath(args.path) || isSensitiveFilePath(check.resolvedPath)) {
+        return {
+          ok: false,
+          errorCode: ErrorCodes.UNAPPROVED_TARGET,
+          detail: 'Reading sensitive credential, key, or browser profile files is forbidden.',
+          target: args.path,
+        };
+      }
+      return { ok: true };
+    },
+    execute: async (args, ctx) => {
+      // Re-verify realpath right before reading (minimize validate-then-use gap).
+      const recheck = await validateFolderInsideAllowlist(args.path, ctx);
+      if (!recheck.ok) {
+        throw new Error(recheck.detail);
+      }
+      const rawTarget = resolve(args.path.trim());
+      const lstats = lstatSync(rawTarget);
+      if (lstats.isSymbolicLink()) {
+        throw new Error('Refusing to read symbolic link.');
+      }
+      if (!lstats.isFile()) {
         throw new Error('Target path is not a regular file.');
       }
+      if (isSensitiveFilePath(rawTarget) || isSensitiveFilePath(recheck.resolvedPath)) {
+        throw new Error('Reading sensitive credential, key, or browser profile files is forbidden.');
+      }
+      if (lstats.size > MAX_APPROVED_FILE_READ_BYTES) {
+        throw new Error(
+          `File size (${lstats.size} bytes) exceeds the ${MAX_APPROVED_FILE_READ_BYTES}-byte safety limit.`,
+        );
+      }
       const limit = args.maxChars ?? 4000;
-      const raw = readFileSync(target, 'utf8');
-      return {
-        path: target,
-        truncated: raw.length > limit,
-        sizeBytes: stats.size,
-        content: raw.slice(0, limit),
-      };
+      const maxReadBytes = Math.min(lstats.size, limit * 4);
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      const fd = openSync(recheck.resolvedPath, flags);
+      try {
+        const buf = Buffer.alloc(maxReadBytes);
+        const bytesRead = maxReadBytes > 0 ? readSync(fd, buf, 0, maxReadBytes, 0) : 0;
+        const decoded = buf.subarray(0, bytesRead).toString('utf8');
+        return {
+          path: recheck.resolvedPath,
+          truncated: decoded.length > limit || bytesRead < lstats.size,
+          sizeBytes: lstats.size,
+          content: decoded.slice(0, limit),
+        };
+      } finally {
+        closeSync(fd);
+      }
     },
   });
 
@@ -311,15 +505,22 @@ export function createBuiltinTools(): Array<MjToolDefinition<any>> {
       const combined = resolve(args.folderPath.trim(), cleanName);
       return validateFolderInsideAllowlist(combined, ctx);
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const cleanName = basename(args.fileName.trim());
-      const targetFolder = resolve(args.folderPath.trim());
+      const combined = resolve(args.folderPath.trim(), cleanName);
+      const recheck = await validateFolderInsideAllowlist(combined, ctx);
+      if (!recheck.ok) {
+        throw new Error(recheck.detail);
+      }
+      if (existsSync(combined) && lstatSync(combined).isSymbolicLink()) {
+        throw new Error('Refusing to overwrite a symbolic link.');
+      }
+      const targetFolder = dirname(recheck.resolvedPath);
       mkdirSync(targetFolder, { recursive: true });
-      const targetFile = resolve(targetFolder, cleanName);
-      writeFileSync(targetFile, args.content, 'utf8');
+      writeFileSync(recheck.resolvedPath, args.content, 'utf8');
       return {
         written: true,
-        path: targetFile,
+        path: recheck.resolvedPath,
         bytesWritten: Buffer.byteLength(args.content, 'utf8'),
       };
     },
@@ -375,6 +576,7 @@ interface BoundedFileMatch {
 }
 
 function collectFilesBounded(
+  rootReal: string,
   dir: string,
   needle: string,
   depth: number,
@@ -389,20 +591,32 @@ function collectFilesBounded(
   }
   for (const entry of entries) {
     if (out.length >= 100) break;
+    if (entry.isSymbolicLink()) continue;
     const fullPath = join(dir, entry.name);
+    let realChild: string;
+    try {
+      const lst = lstatSync(fullPath);
+      if (lst.isSymbolicLink()) continue;
+      realChild = realpathSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!isRealSubpath(rootReal, realChild) || isProtectedSystemPath(realChild)) {
+      continue;
+    }
     if (entry.isDirectory()) {
-      collectFilesBounded(fullPath, needle, depth + 1, out);
+      collectFilesBounded(rootReal, realChild, needle, depth + 1, out);
     } else if (entry.isFile()) {
       if (!needle || entry.name.toLowerCase().includes(needle)) {
         let sizeBytes = 0;
         try {
-          sizeBytes = statSync(fullPath).size;
+          sizeBytes = statSync(realChild).size;
         } catch {
           sizeBytes = 0;
         }
         out.push({
           name: entry.name,
-          path: fullPath,
+          path: realChild,
           sizeBytes,
         });
       }
@@ -471,17 +685,21 @@ function collectFilesBounded(
   const youtubeSearchTool = defineTool({
     name: 'youtube_search',
     description:
-      'Opens YouTube search results over HTTPS via the allowlisted URL opener (requires youtube.com in approved web domains, webLaunch, and externalWebServices).',
+      'Opens YouTube search results over HTTPS via the allowlisted URL opener (requires youtube.com in approved web domains, webLaunch, and externalWebServices). Rate limited to 5 opens/minute per conversation.',
     schema: z.object({
       query: z.string().min(1).max(200).describe('Search query for YouTube videos.'),
     }),
     risk: 'safe',
+    hasSideEffect: true,
     requiredPermission: 'webLaunch',
     requiredPermissions: ['externalWebServices'],
     getTarget: (args) => buildYouTubeTargetUrl(args.query, 'search'),
     summarizeAction: (args) => `Search YouTube for "${args.query.trim()}"`,
-    validatePreflight: async (args, ctx) =>
-      validateUrl(buildYouTubeTargetUrl(args.query, 'search'), ctx),
+    validatePreflight: async (args, ctx) => {
+      const urlCheck = await validateUrl(buildYouTubeTargetUrl(args.query, 'search'), ctx);
+      if (!urlCheck.ok) return urlCheck;
+      return checkYouTubeRateLimit(ctx.conversationId);
+    },
     execute: async (args, ctx) => {
       const targetUrl = buildYouTubeTargetUrl(args.query, 'search');
       const check = await validateUrl(targetUrl, ctx);
@@ -501,7 +719,7 @@ function collectFilesBounded(
   const youtubePlayTool = defineTool({
     name: 'youtube_play',
     description:
-      'Opens a YouTube video URL, video ID, or playback search over HTTPS via the allowlisted URL opener (requires youtube.com allowlisted, webLaunch, and externalWebServices).',
+      'Opens a YouTube video URL, video ID, or playback search over HTTPS via the allowlisted URL opener (requires youtube.com allowlisted, webLaunch, and externalWebServices). Rate limited to 5 opens/minute per conversation.',
     schema: z.object({
       queryOrVideoId: z
         .string()
@@ -510,12 +728,16 @@ function collectFilesBounded(
         .describe('11-character YouTube video ID, https://www.youtube.com/watch URL, or video title.'),
     }),
     risk: 'safe',
+    hasSideEffect: true,
     requiredPermission: 'webLaunch',
     requiredPermissions: ['externalWebServices'],
     getTarget: (args) => buildYouTubeTargetUrl(args.queryOrVideoId, 'play'),
     summarizeAction: (args) => `Open YouTube playback for "${args.queryOrVideoId.trim()}"`,
-    validatePreflight: async (args, ctx) =>
-      validateUrl(buildYouTubeTargetUrl(args.queryOrVideoId, 'play'), ctx),
+    validatePreflight: async (args, ctx) => {
+      const urlCheck = await validateUrl(buildYouTubeTargetUrl(args.queryOrVideoId, 'play'), ctx);
+      if (!urlCheck.ok) return urlCheck;
+      return checkYouTubeRateLimit(ctx.conversationId);
+    },
     execute: async (args, ctx) => {
       const targetUrl = buildYouTubeTargetUrl(args.queryOrVideoId, 'play');
       const check = await validateUrl(targetUrl, ctx);
@@ -533,6 +755,7 @@ function collectFilesBounded(
 
   const webSearchTool = defineTool({
     name: 'web_search',
+    untrustedOutput: true,
     description:
       'Searches the live web via server-side Gemini Google Search grounding or configured search API and returns a brief summary with verifiable sources. Requires externalWebServices.',
     schema: z.object({
@@ -600,11 +823,15 @@ function collectFilesBounded(
     getTarget: (args) => args.folderPath,
     summarizeAction: (args) => `Search files in "${args.folderPath.trim()}" matching "${args.query}"`,
     validatePreflight: async (args, ctx) => validateFolderInsideAllowlist(args.folderPath, ctx),
-    execute: async (args) => {
-      const target = resolve(args.folderPath.trim());
+    execute: async (args, ctx) => {
+      const recheck = await validateFolderInsideAllowlist(args.folderPath, ctx);
+      if (!recheck.ok) {
+        throw new Error(recheck.detail);
+      }
+      const target = recheck.resolvedPath;
       const needle = (args.query ?? '').trim().toLowerCase();
       const matches: BoundedFileMatch[] = [];
-      collectFilesBounded(target, needle, 0, matches);
+      collectFilesBounded(target, target, needle, 0, matches);
       return {
         folderPath: target,
         query: needle,
@@ -657,16 +884,34 @@ function collectFilesBounded(
     getTarget: (args) => args.folderPath,
     summarizeAction: (args) => `Organize files inside approved folder "${args.folderPath.trim()}"`,
     validatePreflight: async (args, ctx) => validateFolderInsideAllowlist(args.folderPath, ctx),
-    execute: async (args) => {
-      const root = resolve(args.folderPath.trim());
+    execute: async (args, ctx) => {
+      const recheck = await validateFolderInsideAllowlist(args.folderPath, ctx);
+      if (!recheck.ok) {
+        throw new Error(recheck.detail);
+      }
+      const root = recheck.resolvedPath;
       const entries = readdirSync(root, { withFileTypes: true });
       let movedCount = 0;
       let skippedCount = 0;
       const details: string[] = [];
 
       for (const entry of entries) {
-        if (!entry.isFile()) continue;
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const src = join(root, entry.name);
+        try {
+          if (lstatSync(src).isSymbolicLink()) {
+            skippedCount += 1;
+            continue;
+          }
+          const realSrc = realpathSync(src);
+          if (!isRealSubpath(root, realSrc)) {
+            skippedCount += 1;
+            continue;
+          }
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
         const ext = (entry.name.split('.').pop() ?? '').toLowerCase();
         const category =
           ext === 'pdf' || ext === 'docx' || ext === 'txt' || ext === 'md'
@@ -880,18 +1125,26 @@ function hasControlChars(text: string): boolean {
   const closeApprovedAppTool = defineTool({
     name: 'close_approved_app',
     description:
-      'Closes running processes matching an allowlisted desktop application (no shell or taskkill strings). Requires appClosing permission.',
+      'Requests graceful window close (WM_CLOSE) for an allowlisted desktop application and only force-terminates remaining processes if explicitly confirmed. Requires appClosing permission and explicit user confirmation.',
     schema: z.object({
       target: z
         .string()
         .min(1)
         .max(300)
         .describe('Label or executable path matching an allowlisted desktop application.'),
+      force: z
+        .boolean()
+        .optional()
+        .describe('If true, allows force-killing stubborn processes after WM_CLOSE timeout (may lose unsaved work).'),
     }),
-    risk: 'safe',
+    risk: 'confirm',
+    hasSideEffect: true,
     requiredPermission: 'appClosing',
     getTarget: (args) => args.target,
-    summarizeAction: (args) => `Close approved application: ${args.target.trim()}`,
+    summarizeAction: (args) =>
+      args.force
+        ? `Close (and force-terminate if needed) approved application: ${args.target.trim()}`
+        : `Close approved application (graceful WM_CLOSE first): ${args.target.trim()}`,
     validatePreflight: async (args, ctx) => {
       const check = await validateApprovedAppEntry(args.target, ctx);
       return check.ok ? { ok: true } : check;
@@ -907,6 +1160,7 @@ function hasControlChars(text: string): boolean {
         approved: true,
         label: match.label,
         target: match.target,
+        forceRequested: args.force === true,
         action: 'close_approved_app',
       };
     },
@@ -1052,13 +1306,15 @@ function hasControlChars(text: string): boolean {
   const windowActionTool = defineTool({
     name: 'window_action',
     description:
-      'Performs an allowlisted desktop window action (minimize_all, maximize, switch, close_tab). Requires windowControl permission.',
+      'Performs an allowlisted desktop window action (minimize_all, maximize, switch, close_tab). close_tab requires explicit confirmation. Requires windowControl permission.',
     schema: z.object({
       action: z
         .enum(['minimize_all', 'maximize', 'switch', 'close_tab'])
         .describe('Allowed window action identifier.'),
     }),
     risk: 'safe',
+    resolveRisk: (args) => (args.action === 'close_tab' ? 'confirm' : 'safe'),
+    hasSideEffect: true,
     requiredPermission: 'windowControl',
     getTarget: (args) => args.action,
     summarizeAction: (args) => `Run window action: ${args.action}`,
@@ -1113,13 +1369,15 @@ function hasControlChars(text: string): boolean {
   const pressShortcutTool = defineTool({
     name: 'press_shortcut',
     description:
-      'Presses a strictly allowlisted keyboard shortcut on desktop (e.g. Ctrl+C, Ctrl+V, Ctrl+W, Alt+Tab, MediaPlayPause). Requires shortcutPress permission.',
+      'Presses a strictly allowlisted keyboard shortcut on desktop. Destructive/editing/window shortcuts (Ctrl+X, Ctrl+V, Ctrl+A, Ctrl+S, Ctrl+W, Ctrl+Z, Ctrl+Y, Alt+Left, Alt+Right, Win+M, Win+D) require explicit confirmation; media keys remain safe. Requires shortcutPress permission.',
     schema: z.object({
       shortcut: z
         .enum(ALLOWLISTED_DESKTOP_SHORTCUTS)
         .describe('Allowlisted keyboard shortcut name.'),
     }),
     risk: 'safe',
+    resolveRisk: (args) => (CONFIRM_DESKTOP_SHORTCUTS.has(args.shortcut) ? 'confirm' : 'safe'),
+    hasSideEffect: true,
     requiredPermission: 'shortcutPress',
     getTarget: (args) => args.shortcut,
     summarizeAction: (args) => `Press allowlisted shortcut ${args.shortcut}`,

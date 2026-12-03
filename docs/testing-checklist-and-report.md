@@ -2,10 +2,10 @@
 
 Implements the **Phase 7** and **Testing Requirements (16 items)** from Section 17 of the MJ Assistant specification.
 
-> **Honest Scope Disclosure (Final Development Instructions):**
-> - **Implemented Stages:** Stages **1, 2, 4, and 5** (Sections 00, 01, 02, 03, 04, 05, 07, 08, 14, 15, 16, 17).
-> - **Deferred Stage 3 Features:** Long-term persistent memory (`memoryAccess`), arbitrary LLM tool/function calling (`tools`), live web/X search, cloud file intelligence (`cloudFileProcessing`), and scheduled automation (`optionalAutomation`) remain **strictly OFF and deferred**.
-> - **Mocked vs Live Boundaries:** Automated tests exercise backend endpoints, SQLite persistence, cost/budget logic, voice state machine/codec, React UI rendering, and error mapping using mocked xAI HTTP streams and in-memory SQLite (`DATABASE_URL=:memory:`). Live `api.x.ai` inference requires a valid user-supplied `XAI_API_KEY` at runtime. Rust/Tauri native compilation in `apps/desktop/src-tauri` requires `rustc`/`cargo` + MSVC Build Tools on Windows.
+> **Honest Scope Disclosure:**
+> - **Implemented Capabilities:** Gemini-primary chat & realtime voice (with zero-cost Ollama/Groq failover), permission-gated AI function calling (`toolCalling` OFF by default), Privacy & Permissions Center, session revocation/CSRF/brute-force hardening, and guarded Windows Tauri 2 Desktop Companion.
+> - **Still Deferred / OFF:** Cross-session long-term persistent memory (`memoryAccess`), cloud document parsers (`cloudFileProcessing`), and scheduled automation (`optionalAutomation`) remain **strictly OFF**.
+> - **Mocked vs Live Boundaries:** Automated Vitest tests exercise backend endpoints, SQLite persistence, cost/budget logic, voice state machine/codec, tool registry/confirmations, React UI rendering, and error mapping using mocked HTTP/SSE streams and in-memory SQLite (`DATABASE_URL=:memory:`). Live Gemini/OpenWeather/xAI inference requires real runtime API keys, and native Rust/Tauri compilation (`cargo test` / `cargo clippy`) runs in Windows CI (`windows-latest`) or on a Windows host with Rust + MSVC Build Tools.
 
 ---
 
@@ -23,12 +23,36 @@ Implements the **Phase 7** and **Testing Requirements (16 items)** from Section 
 | 8 | Bengali and English conversations work | Verified (Prompt Instructions & Route Persistence Mocked) | `tests/voice.test.ts` (Bengali script `হ্যালো MJ` & Banglish instructions), `tests/database.test.ts` (`Banglish`), `tests/server.integration.test.ts` (Bengali `/api/voice/tts`) |
 | 9 | Conversation history persists correctly | Verified (SQLite + Drizzle WAL) | `tests/database.test.ts` (create, search, rename, delete, context turn filtering), `tests/server.integration.test.ts` |
 | 10 | Memory can be created and deleted | **Deferred (Stage 3)** | Intentionally locked OFF (`memoryAccess: false` in `DEFAULT_PERMISSIONS_STATE`); UI explicitly labels Stage 3 Planned/Deferred |
-| 11 | Tools follow authorization rules | **Partially Applicable (Desktop Allowlist Verified; Stage 3 LLM Tool Registry Deferred)** | Stage 4 action authorization, allowlists, shell blocklist, and confirmation gates verified in `tests/privacyDesktop.test.ts`; Stage 3 LLM function-calling registry deferred |
-| 12 | Files are validated correctly | **Partially Applicable (Desktop Path Validation Verified; Stage 3 Cloud Doc Parsers Deferred)** | Stage 4 folder allowlist, protected OS path blocking (`C:\Windows`, `..`), and `fileWrite` confirmation verified in `tests/privacyDesktop.test.ts`; PDF/DOCX/CSV/XLSX/image AI parsing deferred to Stage 3 |
+| 11 | Tools follow authorization rules | **Verified (Server Tool Registry + Single-Use Confirmation + Prompt-Injection Guards)** | `tests/toolCalling.test.tsx`, `tests/desktopTools.test.tsx`, `tests/webAndWorkspaceTools.test.tsx`, `tests/p0Blockers.test.ts` (client `confirmed:true` bypass blocked, single-use bound `confirmationId`, dynamic risk on `close_approved_app`/`press_shortcut`/`window_action`, YouTube 5/min cap, per-turn 5-call cap, untrusted-output escalation) |
+| 12 | Files are validated correctly | **Verified (Realpath + Symlink/Reparse Guard + Sensitive-File Denylist)** | `tests/privacyDesktop.test.ts`, `tests/webAndWorkspaceTools.test.tsx`, `tests/p1Hardening.test.ts` (`realpathSync` + `path.relative`, `.env`/`.pem`/`.key`/`.ssh`/browser-profile denylist, `O_NOFOLLOW` bounded read, production `ENABLE_SERVER_FILE_TOOLS=false`, Rust `is_reparse_or_symlink`) |
 | 13 | API credentials are not exposed | Verified (Automated Integration + Bundle Scan) | `tests/server.integration.test.ts`, `tests/privacyDesktop.test.ts` (export exclusion), `.env.example` check, built bundle regex scan on `apps/web/dist/assets/*.js` |
-| 14 | Desktop permissions are enforced | Verified (Backend/Shared Guardrails; Tauri Rust Uncompiled on Current Host) | `tests/privacyDesktop.test.ts` (all 8 OS capability classes ship `false`, no master enable toggle, shell blocklist, audit log); Tauri `src-tauri` awaits Windows machine with `rustc`/`cargo` |
+| 14 | Desktop permissions are enforced | **Verified (Backend/Shared Guardrails + Rust Native Dialogs; Rust CI on `windows-latest`)** | `tests/privacyDesktop.test.ts`, `tests/desktopTools.test.tsx`, `tests/p0Blockers.test.ts`, `tests/p1Hardening.test.ts`, `tests/p2Correctness.test.ts` (all OS capabilities ship `false`, native OS Yes/No dialog for enabling permissions and destructive actions, shared `packages/shared/policy/blocked-executables.json`, Windows verbatim path stripping; native `cargo test` runs on `windows-latest` CI) |
 | 15 | Error states are understandable | Verified (Shared Mapper & HTTP Routes) | `packages/shared/src/errors.ts`, `tests/xaiClient.test.ts` (`401`/`402`/`404`/`429`/`503`/network), `tests/privacyDesktop.test.ts` (`403`/`409`) |
 | 16 | Web and desktop interfaces are responsive | Verified (Tailwind Responsive Layout + React Render Checks) | `Sidebar`, `HomeDashboard`, `ChatWorkspace`, `UsageDashboardView`, `DesktopView`, `PrivacyCenterView`, `SettingsView` responsive grid classes rendered in `tests/frontend.ui.test.tsx`; manual Chrome/Edge visual check recommended on device viewports |
+
+---
+
+## Rust Unit Tests (`apps/desktop/src-tauri`)
+
+Executed automatically by `.github/workflows/ci.yml` (`rust-windows` job on `windows-latest`):
+
+- **`src/permissions.rs`**:
+  - `blocks_lolbins_interpreters_and_script_extensions` (loads canonical `packages/shared/policy/blocked-executables.json`)
+  - `enforces_absolute_exe_path_validation` (including `\\?\C:\Users\x\app.exe`, `C:\Users\O'Brien\R&D\App$1.exe`, `v1..2.exe`, and rejecting `\\?\UNC\server\share\a.exe`)
+  - `handles_windows_verbatim_and_protected_paths_cross_platform` (verbatim & multi-drive `Windows`/`Program Files`/`ProgramData`, `C:\Windows\..`, `a..b.txt`)
+  - `canonicalize_clean_strips_verbatim_prefix_on_windows_fs` (`#[cfg(windows)]`)
+  - `normalizes_valid_domains_and_rejects_malformed`
+  - `desktop_permissions_default_ships_all_capabilities_off`
+- **`src/desktop_actions.rs`**:
+  - `permission_enable_requires_native_confirmation_but_disable_is_free`
+  - `warns_when_approving_shared_public_suffix_hosts` (`github.io`, `vercel.app`, etc.)
+  - `rejects_url_bypasses_and_allows_exact_and_subdomains`
+- **`src/desktop_controls.rs`**:
+  - `validates_volume_and_brightness_bounds`
+  - `enforces_allowlisted_shortcuts_only`
+  - `rejects_control_chars_and_oversized_type_text`
+  - `validates_window_and_power_actions_and_confirmation_gate`
+  - `matches_allowlisted_process_executable_case_insensitively` (plus confirmation message formatting helpers)
 
 ---
 
